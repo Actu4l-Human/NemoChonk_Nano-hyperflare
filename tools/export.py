@@ -68,7 +68,18 @@ def main(mode, *argv):
     size = sum(size for key, (size, _) in MODEL['files'].items() if key.endswith('.safetensors'))
     target = replace(base, alias='nemochonk-heretic', repository=MODEL['repository'],
                      revision=MODEL['revision'], stored_bytes=size, served_model_name=NAME)
-    recipes = (replace(RECIPE, checkpoints=(target,), served_model_name=NAME),)
+
+    def usage(prepared):
+        rank, = RECIPE.usage(prepared)
+        # On GB10 CUDA free excludes reclaimable file cache. Use the planner's live DRAM budget.
+        gpu, = Host.discover().gpus
+        if gpu.integrated:
+            print(f'After capture: {gpu.free_bytes / 2**30:.2f} GiB available on {gpu.name} '
+                  f'({rank.free_bytes / 2**30:.2f} GiB CUDA free)', flush=True)
+            rank = replace(rank, free_bytes=gpu.free_bytes)
+        return (rank,)
+
+    recipes = (replace(RECIPE, checkpoints=(target,), served_model_name=NAME, usage=usage),)
     if mode == 'capture':
         return cli.main(argv, recipes=recipes, source_roots=(('hyperflare_recipes', Path.cwd() / 'recipes/hyperflare_recipes'),))
     args = cli.parse_args(argv, recipes=recipes)

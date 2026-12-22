@@ -1,9 +1,11 @@
 import contextlib
+import errno
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -36,6 +38,22 @@ class Workflow(unittest.TestCase):
         self.assertNotEqual(self.cli('./start.sh', '--dry-run', PARALLEL='5').returncode, 0)
         self.assertFalse(self.state.exists())
 
+    def test_start_reuses_time_wait_port_but_rejects_live_listener(self):
+        with socket.create_server(('127.0.0.1', 0)) as listener:
+            address = listener.getsockname()
+            env = dict(PORT=str(address[1]), HF_HUB_OFFLINE='1')
+            busy = self.cli('./start.sh', **env)
+            self.assertNotEqual(busy.returncode, 0)
+            self.assertIn(os.strerror(errno.EADDRINUSE), busy.stderr)
+
+            # Close the server side first so its port enters TIME_WAIT.
+            with socket.create_connection(address, timeout=2) as client:
+                listener.accept()[0].close()
+                self.assertEqual(client.recv(1), b'')
+
+        restart = self.cli('./start.sh', **env)
+        self.assertNotIn(os.strerror(errno.EADDRINUSE), restart.stderr)
+        self.assertTrue((self.state / 'config.toml').is_file(), restart.stderr)
     def test_missing_offline_core_and_insecure_state_fail_before_setup(self):
         result = self.cli('./start.sh', PREPARE='0', HF_HUB_OFFLINE='1')
         self.assertNotEqual(result.returncode, 0)

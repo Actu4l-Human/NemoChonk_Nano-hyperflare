@@ -228,6 +228,7 @@ Compare: python3.12 tools/bench.py --case retrieval --label control''')
         if start:
             serve_command(state, build, '', args.profile, port)
             with socket.socket() as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 probe.bind(('127.0.0.1', port))
         write_atomic(state / 'config.toml', config)
         if args.plan or not marker.is_file():
