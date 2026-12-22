@@ -66,17 +66,31 @@ def positive(x):
     return x
 
 
+def nonnegative(x):
+    if type(x) not in (float, int) or not math.isfinite(x) or x < 0:
+        raise ValueError("invalid timing")
+    return x
+
+
 def metrics(reply):
     t = reply["timings"]
     row = {k: count(t, k) for k in ("cache_n", "prompt_n", "predicted_n")}
-    row.update({k: positive(t[k]) for k in ("prompt_ms", "predicted_ms")})
-    # Native prompt_n excludes cache hits. First-to-last decode spans n - 1 intervals.
+    row["prompt_ms"] = positive(t["prompt_ms"])
+    row["predicted_ms"] = nonnegative(t["predicted_ms"])
+    # Native prompt_n excludes cache hits. First-to-last decode spans n - 1 intervals;
+    # single-step completions emit all tokens in one batch so predicted_ms == 0.
     prompt = row["cache_n"] + row["prompt_n"]
     generated = row["predicted_n"]
-    rate = positive((generated - 1) * 1000 / row["predicted_ms"])
-    if not prompt or not math.isclose(positive(t.get("predicted_per_second", rate)), rate, rel_tol=0.001):
+    if not generated:
+        raise ValueError("empty completion")
+    has_intervals = row["predicted_ms"] > 0 and generated > 1
+    rate = positive((generated - 1) * 1000 / row["predicted_ms"]) if has_intervals else 0.0
+    reported = nonnegative(t.get("predicted_per_second", rate))
+    if not prompt or not math.isclose(reported, rate, rel_tol=0.001, abs_tol=1e-9):
         raise ValueError("inconsistent timings")
-    row.update(prompt_tokens=prompt, decode_tps=rate)
+    row["prompt_tokens"] = prompt
+    if has_intervals:
+        row["decode_tps"] = rate
     if "draft_n" in t or "draft_n_accepted" in t:
         row.update(draft_n=count(t, "draft_n"), draft_n_accepted=count(t, "draft_n_accepted"))
         if not row["draft_n"] or row["draft_n_accepted"] > row["draft_n"]:
@@ -175,7 +189,7 @@ def main():
     parser.add_argument("--port", type=int, default=8888)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--warmup", type=int, default=1)
-    parser.add_argument("--effort", choices=("low", "high", "max"), default="low")
+    parser.add_argument("--effort", choices=("none", "low", "high", "max"), default="low")
     parser.add_argument("--case", choices=("arithmetic", "retrieval", "json", "code"), default="arithmetic")
     parser.add_argument("--repeat-prefix", action="store_true", help="Reuse one prompt including warmups")
     parser.add_argument("--receipt", type=Path, metavar="PATH", help="Write a new JSON file")

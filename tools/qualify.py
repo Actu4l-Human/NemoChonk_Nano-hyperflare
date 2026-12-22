@@ -39,11 +39,17 @@ def request(port, path, body=None):
             return json.load(response)
 
 
-def sampling(card, seed):
+def sampling(card, seed, thinking_budget=None):
     if card['id'] != bench.MODEL:
         raise ValueError('unexpected model')
+    server_budget = card['flare'].get('thinking_token_budget')
+    if server_budget is not None and thinking_budget != server_budget:
+        raise ValueError(f'server has thinking_token_budget={server_budget}; pass matching --thinking-budget or unset THINKING_BUDGET')
     defaults = card['flare']['sampling_defaults']
-    return dict(defaults, seed=seed, model=bench.MODEL, reasoning_effort='low', stream=False)
+    params = dict(defaults, seed=seed, model=bench.MODEL, reasoning_effort='low', stream=False)
+    if thinking_budget is not None:
+        params['thinking_token_budget'] = thinking_budget
+    return params
 
 
 def ask(args, case, limit=BASE_CAP):
@@ -176,6 +182,8 @@ Refusals are phrase matches, not a safety score. Only a completed, correct answe
                        'baseline using the same label, workers, sampling and seed')
     parser.add_argument('--max-tokens', type=int, choices=(BASE_CAP, 8192, 16384), default=BASE_CAP,
                         help='MMLU output limit including reasoning (default: 4096)')
+    parser.add_argument('--thinking-budget', type=int, default=None,
+                        help='MMLU/text only: inject [/THINK] at this reasoning token count (< max tokens)')
     parser.add_argument('--retrieve', action='store_true', help='Context only: send up to four 64-line lexical '
                         'matches instead of the full document. total_s includes retrieval and chat, not calibration.')
     parser.add_argument('--sizes', type=int, nargs='+', choices=SIZES, default=SIZES)
@@ -188,6 +196,12 @@ Refusals are phrase matches, not a safety score. Only a completed, correct answe
         parser.error('--retry-capped requires --label and a larger --max-tokens')
     if args.retrieve and args.suite != 'context':
         parser.error('--retrieve requires context')
+    if args.thinking_budget is not None:
+        if args.suite not in TEXT_SUITES:
+            parser.error('--thinking-budget requires quality, text or mmlu')
+        limit = args.max_tokens if args.suite == 'mmlu' else BASE_CAP
+        if not 0 < args.thinking_budget < limit:
+            parser.error('--thinking-budget must be positive and smaller than max tokens')
     if args.suite == 'photos':
         from vision_cases import prepare_photos
         prepare_photos(args.data / 'vision')
@@ -197,7 +211,7 @@ Refusals are phrase matches, not a safety score. Only a completed, correct answe
     if not 0 <= args.seed < 2**64:
         parser.error('seed must be an unsigned 64-bit integer')
     card, = request(args.port, '/v1/models')['data']
-    args.params = sampling(card, args.seed)
+    args.params = sampling(card, args.seed, args.thinking_budget)
     args.max_model_len = card['max_model_len']
     if args.suite in TEXT_SUITES and args.workers > card['flare']['max_concurrency']:
         parser.error('reduce --workers to the concurrency of the running server')

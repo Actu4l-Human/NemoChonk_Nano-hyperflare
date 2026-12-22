@@ -12,14 +12,14 @@ import bench
 CASES = ('arithmetic', 'json', 'code', 'retrieval')
 
 
-def measure(port, clients, round_id):
+def measure(port, clients, round_id, *, effort='low'):
     def worker(index):
         rows = []
         for offset in range(len(CASES)):
             case = CASES[(index + offset) % len(CASES)]
             prompt, expected = bench.task(case)
             seed = 100000 * round_id + 1000 * clients + 10 * index + offset
-            body = json.dumps(dict(bench.PARAMS, reasoning_effort='low', seed=seed,
+            body = json.dumps(dict(bench.PARAMS, reasoning_effort=effort, seed=seed,
                                    cache_salt=secrets.token_hex(8), messages=[dict(role='user', content=prompt)])).encode()
             start = time.monotonic()
             row = bench.request(port, body, expected)
@@ -49,14 +49,15 @@ def main():
     parser.add_argument('--port', type=int, default=8888)
     parser.add_argument('--clients', type=int, required=True, choices=(1, 2, 4))
     parser.add_argument('--round', type=int, default=0)
+    parser.add_argument('--effort', choices=('none', 'low', 'high', 'max'), default='low')
     parser.add_argument('--label', default='', help='Profile label to save verbatim')
     parser.add_argument('--receipt', type=Path, required=True, help='New JSON file')
     args = parser.parse_args()
     if not 1 <= args.port <= 65535 or not 0 <= args.round <= 42949:
         parser.error('port must be 1..65535 and round must be 0..42949')
     with args.receipt.open('x', encoding='utf-8') as output:
-        result = measure(args.port, args.clients, args.round)
-        result.update(label=args.label, params=dict(bench.PARAMS, reasoning_effort='low'))
+        result = measure(args.port, args.clients, args.round, effort=args.effort)
+        result.update(label=args.label, params=dict(bench.PARAMS, reasoning_effort=args.effort))
         print(json.dumps(result, indent=2, allow_nan=False), file=output)
     print(json.dumps({k: v for k, v in result.items() if k not in ('rows', 'params')}, allow_nan=False))
     return int(not result['valid'] or result['correct'] != result['requests'])

@@ -18,12 +18,14 @@ import tempfile
 from typing import Literal
 
 import stack
+from recipe_patches import apply_patches, patch_digest
 
 
 @dataclass(frozen=True)
 class Export:
     drafts: int
     extra: tuple[str, ...] = ()
+    gb10: bool = False
 
     def flags(self):
         return ['--gpus', '0', '--max-concurrency', '4', '--image-concurrency', '1',
@@ -42,11 +44,15 @@ class Profile:
 CONTROL = Export(3)
 DRAFT = Export(7, ('--draft-head-quantization', 'nvfp4'))
 GDP = Export(7, (*DRAFT.extra, '--gdp-quantization', 'mxfp8'))
+GDP_SM121 = Export(7, (*GDP.extra, '--sm121-full-moe'), gb10=True)
+GDP_FAST = Export(7, (*GDP_SM121.extra, '--lm-head-quantization', 'mxfp8', '--draft-vocab-size', '65536'), gb10=True)
 PROFILES = {
     'control': Profile(CONTROL, 3), 'native': Profile(CONTROL, 0), 'short': Profile(CONTROL, 1),
     'draft': Profile(DRAFT, 3), 'deep': Profile(DRAFT, 7), 'draft-fixed': Profile(DRAFT, 3, 'fixed'),
     'gdp': Profile(GDP, 3), 'gdp-deep': Profile(GDP, 7), 'gdp-fixed': Profile(GDP, 3, 'fixed'),
     'gdp-aware': Profile(GDP, 3, 'aware'),
+    'gdp-sm121': Profile(GDP_SM121, 3),
+    'gdp-fast': Profile(GDP_FAST, 3),
 }
 
 # Helios scores prefix survival as p**alpha. Keep the ordinary forecast for batches 1 and 2.
@@ -60,7 +66,8 @@ def configure():
     if not path.exists():
         return
     keys = {'STATE_DIR', 'CUDA_HOME', 'FLARE_PROFILE', 'PREPARE', 'HF_HUB_OFFLINE',
-            'PORT', 'PARALLEL', 'CONTEXT', 'PREFIX_CACHE_GIB', 'PREFIX_WORK_PERCENT'}
+            'PORT', 'PARALLEL', 'CONTEXT', 'PREFIX_CACHE_GIB', 'PREFIX_WORK_PERCENT',
+            'SCHEDULER_POLICY', 'THINKING_BUDGET'}
     for n, line in enumerate(path.read_text().splitlines(), 1):
         line = line.strip()
         if not line or line.startswith('#'):
@@ -94,42 +101,45 @@ def core_path(state, entry):
     return core
 
 
+def scheduler_policy():
+    policy = os.getenv('SCHEDULER_POLICY', 'balanced')
+    if policy not in ('balanced', 'interactive', 'throughput'):
+        raise ValueError('SCHEDULER_POLICY must be balanced, interactive or throughput')
+    return policy
+
+
 def configuration(state):
     paths = {'hub_cache': state / 'hf/hub', 'kernel_cache': state / 'kernels' / stack.BUILD_ID,
              'core_cache': state / 'cores'}
     settings = ''.join(f'{name} = {json.dumps(str(path), ensure_ascii=False)}\n' for name, path in paths.items())
     fraction = number('PREFIX_WORK_PERCENT', 5, 0, 100) / 100
-    return (f'[server]\nscheduler_checkpoint_extra_work_fraction = {fraction}\n'
+    thinking = number('THINKING_BUDGET', 0, 0, 32768)
+    budget = f'thinking_token_budget = {thinking}\n' if thinking else ''
+    return (f'[server]\nscheduler_checkpoint_extra_work_fraction = {fraction}\n{budget}'
             f'[memory]\nreserve = "8G"\n[paths]\n{settings}')
 
 
 @contextmanager
-def recipe_root(build, greedy):
-    if not greedy:
+def recipe_root(build, *, greedy, gb10):
+    if not greedy and not gb10:
         yield build
         return
-    # Mistral 5 records fixed sampling defaults at capture; temperature zero is clamped to one.
     with tempfile.TemporaryDirectory(dir=build) as temp:
         root = Path(temp)
         package = Path('recipes/hyperflare_recipes')
         shutil.copytree(build / package, root / package, ignore=shutil.ignore_patterns('__pycache__'))
-        recipe = root / package / 'recipes/mistral5/recipe.py'
-        source = recipe.read_text()
-        original = '    sampling_defaults=SamplingDefaults(\n        temperature=1.0,\n        top_p=1.0,\n        top_k=-1,'
-        if source.count(original) != 1:
-            raise ValueError('Unexpected Mistral 5 sampling declaration; refusing greedy export')
-        recipe.write_text(source.replace(original, original.replace('top_k=-1', 'top_k=1')))
+        apply_patches(root / package, greedy=greedy, gb10=gb10)
         yield root
 
 
-def prepare(state, build, marker, flags, plan, lock, greedy):
+def prepare(state, build, marker, flags, plan, lock, *, greedy, gb10):
     python = stack.install(state, build, plan, lock)
     env = stack.environment(state)
     env['PATH'] = f"{python.parent}:{env['PATH']}"
     mode = 'plan' if plan else 'prepare'
     cmd = [python, '-Bs', stack.ROOT / 'tools/export.py', mode, *flags]
     entries = []
-    with recipe_root(build, greedy) as root:
+    with recipe_root(build, greedy=greedy, gb10=gb10) as root:
         env['PYTHONPATH'] = os.pathsep.join((str(root / 'recipes'), str(build / 'engine')))
         with subprocess.Popen(cmd, cwd=root, env=env, text=True, stdout=subprocess.PIPE,
                               pass_fds=(lock,)) as proc:
@@ -178,7 +188,7 @@ def serve_command(state, build, core, profile, port):
             '--publisher-keys', str(state / 'development-publisher.json'),
             '--trust-store', str(state / 'trust.toml'), '--verify-weights', '--offline',
             '--gpus', '0', '--host', '127.0.0.1', '--no-advertise', '--port', str(port),
-            '--served-model-name', stack.NAME, '--scheduler-policy', 'balanced',
+            '--served-model-name', stack.NAME, '--scheduler-policy', scheduler_policy(),
             '--max-concurrency', str(number('PARALLEL', 4, 1, 4)), '--memory-limit', '100G',
             '--kv-cache-limit', str(number('CONTEXT', 1048576, 4096, 4194304)), '--kv-cache-extend', 'off',
             '--prefix-cache-memory', f'{cache}G' if cache else '0',
@@ -235,6 +245,9 @@ Profiles sharing one core (numbers are maximum MTP draft tokens):
   draft-fixed 3, gdp-fixed 3      experimental: disable adaptive verification
   gdp-aware 3                     experimental: favor wider verification at batch four
                                   with a separate release binary and the same GDP core
+  gdp-sm121 3                     experimental: give routed MoE all 48 SMs on GB10 TP=1
+  gdp-fast 3                      experimental: SM121 full MoE + MXFP8 target LM head
+                                  + 65,536-token NVFP4 draft shortlist (lossy LM head)
 
 Use .env.example for overrides. Set PREPARE=0 to require an existing core.
 Compare: python3.12 tools/bench.py --case retrieval --label control''')
@@ -273,8 +286,8 @@ Compare: python3.12 tools/bench.py --case retrieval --label control''')
     flags = ['export', 'nemochonk-heretic', '--config', str(state / 'config.toml'), *export.flags()]
     digest = hashlib.sha256(json.dumps([stack.BUILD_ID, stack.MODEL, flags], sort_keys=True).encode())
     digest.update((stack.ROOT / 'tools/export.py').read_bytes())
+    digest.update(patch_digest(greedy=args.greedy, gb10=export.gb10))
     if args.greedy:
-        digest.update(b'mistral5:top_k=1')
         print('Greedy sampling: separate top-k 1 core. The normal sampled core is unchanged.', flush=True)
     marker = state / f'core-{digest.hexdigest()[:24]}'
     port = number('PORT', 8888, 1, 65535)
@@ -307,7 +320,7 @@ Compare: python3.12 tools/bench.py --case retrieval --label control''')
                 probe.bind(('127.0.0.1', port))
         write_atomic(state / 'config.toml', config)
         if args.plan or not marker.is_file():
-            prepare(state, build, marker, flags, args.plan, lock, args.greedy)
+            prepare(state, build, marker, flags, args.plan, lock, greedy=args.greedy, gb10=export.gb10)
         if args.plan:
             return
         core = core_path(state, marker.read_text().rstrip('\n'))

@@ -78,10 +78,45 @@ class Workflow(unittest.TestCase):
         with unittest.mock.patch.object(launch, 'AWARE_PATCH', launch.AWARE_PATCH + '\n'):
             self.assertNotEqual(launch.runtime(self.root, 'gdp-aware'), original)
 
+    def test_gb10_fast_profiles_use_distinct_cores_and_configurable_server_knobs(self):
+        def preview(profile, **extra_env):
+            run = self.cli('./start.sh', '--dry-run', '--profile', profile, **extra_env)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            lines = run.stdout.splitlines()
+            return next(s.split(' | ')[-1] for s in lines if ' | ' in s), lines[1], lines[-1]
+
+        gdp_marker, _, gdp_serve = preview('gdp')
+        sm_marker, sm_export, sm_serve = preview('gdp-sm121')
+        fast_marker, fast_export, fast_serve = preview('gdp-fast', SCHEDULER_POLICY='interactive')
+
+        self.assertEqual(len({gdp_marker, sm_marker, fast_marker}), 3)
+        self.assertIn('--sm121-full-moe', sm_export)
+        self.assertNotIn('--lm-head-quantization', sm_export)
+        self.assertIn('--lm-head-quantization mxfp8 --draft-vocab-size 65536', fast_export)
+        self.assertIn('--scheduler-policy balanced', gdp_serve)
+        self.assertIn('--scheduler-policy interactive', fast_serve)
+        self.assertNotIn('--no-mtp-adaptive-verification', sm_serve)
+
+        bad = self.cli('./start.sh', '--dry-run', SCHEDULER_POLICY='fifo')
+        self.assertNotEqual(bad.returncode, 0)
+        os.environ['THINKING_BUDGET'] = '3584'
+        try:
+            self.assertIn('thinking_token_budget = 3584\n', launch.configuration(self.state))
+        finally:
+            os.environ.pop('THINKING_BUDGET', None)
+        self.assertNotIn('thinking_token_budget', launch.configuration(self.state))
+        card = {'id': launch.stack.NAME, 'flare': {'sampling_defaults': {'top_k': -1}, 'thinking_token_budget': 3584}}
+        with self.assertRaises(ValueError):
+            sampling(card, 42)
+        self.assertEqual(sampling(card, 42, 3584)['thinking_token_budget'], 3584)
+
     def test_budget_and_retrieval_controls_require_their_own_suites(self):
         for options in [('text', '--holdout'), ('vision', '--max-tokens', '8192'), ('mmlu', '--retrieve'),
                         ('mmlu', '--retry-capped', 'old', '--label', 'draft'),
-                        ('mmlu', '--holdout', '--retry-capped', 'old', '--max-tokens', '16384')]:
+                        ('mmlu', '--holdout', '--retry-capped', 'old', '--max-tokens', '16384'),
+                        ('vision', '--thinking-budget', '1024'),
+                        ('mmlu', '--thinking-budget', '0'),
+                        ('mmlu', '--thinking-budget', '4096')]:
             with self.subTest(options=options):
                 result = self.cli(sys.executable, '-EBs', 'tools/qualify.py', *options, '--receipt', 'new')
                 self.assertEqual(result.returncode, 2, result.stderr)
