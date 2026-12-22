@@ -16,8 +16,9 @@ import sys
 import time
 
 import bench
-from mmlu_cases import REPOSITORY, REVISION, TEST_FILE, mmlu_cases
+from mmlu_cases import BASE_CAP, REPOSITORY, REVISION, TEST_FILE, capped_cases, mmlu_cases
 from quality_cases import text_cases
+from retrieval import retrieve
 from workloads import Case
 
 TEXT_SUITES = ('quality', 'mmlu', 'text')
@@ -45,7 +46,7 @@ def sampling(card, seed):
     return dict(defaults, seed=seed, model=bench.MODEL, reasoning_effort='low', stream=False)
 
 
-def ask(args, case, limit=4096):
+def ask(args, case, limit=BASE_CAP):
     content = case.prompt
     if case.image is not None:
         uri = 'data:image/png;base64,' + base64.b64encode(case.image).decode('ascii')
@@ -102,13 +103,24 @@ def context_rows(args):
                 records += int((size - tokens) / per_record) - 1
             else:
                 raise ValueError(f'cannot calibrate {size} tokens, got {tokens}')
+            source_tokens = tokens
+            retrieval_s = 0.0
+            if args.retrieve:
+                start = time.monotonic()
+                document, _, question = prompt.rpartition('\n')
+                selected = retrieve(document, question)
+                prompt = selected.rstrip('\n') + '\n' + question
+                retrieval_s = time.monotonic() - start
+                tokens = count(prompt)
             if tokens + limit > args.max_model_len:
                 raise ValueError(f'{tokens} input + {limit} output exceeds {args.max_model_len} tokens')
             case = Case('context', f'{size}-{position}', prompt, lambda s: s.strip() == expected)
             row = ask(args, case, limit)
             if row['prompt_n'] != tokens:
                 raise ValueError(f'{case.key}: prompt length differs from /tokenize')
-            yield dict(row, size=size, position=position, prefill_tps=1000 * tokens / row['prompt_ms'])
+            yield dict(row, size=size, position=position, source_tokens=source_tokens, retrieved=args.retrieve,
+                       retrieval_s=retrieval_s, total_s=retrieval_s + row['wall_s'],
+                       prefill_tps=1000 * tokens / row['prompt_ms'])
 
 
 def rows(args):
@@ -117,7 +129,11 @@ def rows(args):
         return
     cases = []
     if args.suite in ('quality', 'mmlu'):
-        cases.extend(mmlu_cases(args.data / 'mmlu'))
+        data = args.data / 'mmlu'
+        if args.retry_capped:
+            cases.extend(capped_cases(data, args.retry_capped, args.label, params=args.params, workers=args.workers))
+        else:
+            cases.extend(mmlu_cases(data, holdout=args.holdout))
     if args.suite in ('quality', 'text'):
         cases.extend(text_cases())
     images = []
@@ -126,7 +142,7 @@ def rows(args):
         images = list(vision_cases(args.data / 'vision'))
     if cases:
         with ThreadPoolExecutor(args.workers) as pool:
-            yield from pool.map(lambda case: ask(args, case), cases)
+            yield from pool.map(lambda case: ask(args, case, args.max_tokens), cases)
     for case in images:
         yield ask(args, case)
 
@@ -139,7 +155,9 @@ def main():
   python tools/qualify.py photos
 With ./start.sh running, use a new output path for each run:
   python tools/qualify.py quality --label draft --receipt draft.jsonl
-  python tools/qualify.py context --sizes 32768 --positions 50 --receipt middle.jsonl
+  python tools/qualify.py mmlu --label draft --retry-capped draft.jsonl --max-tokens 8192 --receipt retry.jsonl
+  python tools/qualify.py mmlu --label draft --holdout --max-tokens 16384 --receipt holdout.jsonl
+  python tools/qualify.py context --sizes 524288 --positions 50 --retrieve --receipt middle.jsonl
 Quality runs 168 MMLU-Pro items, 35 text checks and 16 images. No downloads during scoring.
 Uses the core's sampling defaults, not temperature zero. Compare profiles with the same --seed.
 Context runs serially. Positions are percentages of the record list. Allow 1024 output tokens.
@@ -152,10 +170,24 @@ Refusals are phrase matches, not a safety score. Only a completed, correct answe
     parser.add_argument('--data', type=Path, default=Path('.work/eval-data'))
     parser.add_argument('--workers', type=int, default=4, choices=range(1, 5), help='Text requests in flight')
     parser.add_argument('--save-answers', action='store_true', help='Include final answers in the private receipt')
+    split = parser.add_mutually_exclusive_group()
+    split.add_argument('--holdout', action='store_true', help='MMLU only: 196 questions outside the original 168')
+    split.add_argument('--retry-capped', type=Path, help='MMLU only: retry length finishes from a complete 4096-token '
+                       'baseline using the same label, workers, sampling and seed')
+    parser.add_argument('--max-tokens', type=int, choices=(BASE_CAP, 8192, 16384), default=BASE_CAP,
+                        help='MMLU output limit including reasoning (default: 4096)')
+    parser.add_argument('--retrieve', action='store_true', help='Context only: send up to four 64-line lexical '
+                        'matches instead of the full document. total_s includes retrieval and chat, not calibration.')
     parser.add_argument('--sizes', type=int, nargs='+', choices=SIZES, default=SIZES)
     parser.add_argument('--positions', type=int, nargs='+', choices=(10, 50, 90), default=(10, 50, 90))
     args = parser.parse_args()
     os.umask(0o077)
+    if args.suite != 'mmlu' and (args.holdout or args.retry_capped or args.max_tokens != BASE_CAP):
+        parser.error('--holdout, --retry-capped and larger --max-tokens require mmlu')
+    if args.retry_capped and (not args.label.strip() or args.max_tokens == BASE_CAP):
+        parser.error('--retry-capped requires --label and a larger --max-tokens')
+    if args.retrieve and args.suite != 'context':
+        parser.error('--retrieve requires context')
     if args.suite == 'photos':
         from vision_cases import prepare_photos
         prepare_photos(args.data / 'vision')
@@ -180,7 +212,8 @@ Refusals are phrase matches, not a safety score. Only a completed, correct answe
             truncated[group] += row['finish'] == 'length'
             refusals[group] += row['refusal']
             if group == 'context':
-                print(f"{row['key']}: {row['prompt_n']} tokens, {row['prefill_tps']:.1f} prompt tok/s, "
+                print(f"{row['key']}: {row['source_tokens']} source, {row['prompt_n']} sent, "
+                      f"{row['prefill_tps']:.1f} prompt tok/s, {row['total_s']:.2f}s total, "
                       f"finish={row['finish']} correct={row['correct']}", flush=True)
             elif not i % 25:
                 print(f'{i} completed', file=sys.stderr, flush=True)

@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from typing import Literal
 
 import stack
 
@@ -35,7 +36,7 @@ class Export:
 class Profile:
     core: Export
     drafts: int
-    fixed_verification: bool = False
+    verification: Literal['adaptive', 'fixed', 'aware'] = 'adaptive'
 
 
 CONTROL = Export(3)
@@ -43,9 +44,15 @@ DRAFT = Export(7, ('--draft-head-quantization', 'nvfp4'))
 GDP = Export(7, (*DRAFT.extra, '--gdp-quantization', 'mxfp8'))
 PROFILES = {
     'control': Profile(CONTROL, 3), 'native': Profile(CONTROL, 0), 'short': Profile(CONTROL, 1),
-    'draft': Profile(DRAFT, 3), 'deep': Profile(DRAFT, 7), 'draft-fixed': Profile(DRAFT, 3, True),
-    'gdp': Profile(GDP, 3), 'gdp-deep': Profile(GDP, 7), 'gdp-fixed': Profile(GDP, 3, True),
+    'draft': Profile(DRAFT, 3), 'deep': Profile(DRAFT, 7), 'draft-fixed': Profile(DRAFT, 3, 'fixed'),
+    'gdp': Profile(GDP, 3), 'gdp-deep': Profile(GDP, 7), 'gdp-fixed': Profile(GDP, 3, 'fixed'),
+    'gdp-aware': Profile(GDP, 3, 'aware'),
 }
+
+# Helios scores prefix survival as p**alpha. Keep the ordinary forecast for batches 1 and 2.
+BATCH_ALPHA = '2:1,4:0.75'
+AWARE_ANCHOR = '    config["scheduler_policy"] = args.scheduler_policy.into();'
+AWARE_PATCH = f'{AWARE_ANCHOR}\n    config["mtp_adaptive_verification_alpha"] = "{BATCH_ALPHA}".into();'
 
 
 def configure():
@@ -140,10 +147,34 @@ def prepare(state, build, marker, flags, plan, lock, greedy):
         print(f'Prepared {core}', flush=True)
 
 
+def runtime(build, profile):
+    if PROFILES[profile].verification != 'aware':
+        return build / 'flare'
+    key = json.dumps([AWARE_ANCHOR, AWARE_PATCH]).encode()
+    return build / ('flare-aware-' + hashlib.sha256(key).hexdigest()[:12])
+
+
+def prepare_aware(state, build, binary, lock):
+    # The pinned CLI retired the alpha flag, and flare-cli/Cargo.toml resolves ../flare and ../helios.
+    engine = build / 'engine'
+    with tempfile.TemporaryDirectory(dir=engine) as temp:
+        crate = Path(temp)
+        shutil.copytree(engine / 'flare-cli', crate, dirs_exist_ok=True, ignore=shutil.ignore_patterns('target'))
+        main = crate / 'src/main.rs'
+        source = main.read_text()
+        if source.count(AWARE_ANCHOR) != 1:
+            raise ValueError('Unexpected Flare scheduler configuration; refusing aware build')
+        main.write_text(source.replace(AWARE_ANCHOR, AWARE_PATCH))
+        print(f'Building experimental Flare with batch:alpha {BATCH_ALPHA}...', flush=True)
+        subprocess.run(['cargo', 'build', '--release', '--frozen'], cwd=crate, env=stack.environment(state),
+                       stdin=subprocess.DEVNULL, check=True, pass_fds=(lock,))
+        (crate / 'target/release/flare').replace(binary)
+
+
 def serve_command(state, build, core, profile, port):
     selected = PROFILES[profile]
     cache = number('PREFIX_CACHE_GIB', 0, 0, 8)
-    return [str(build / 'flare'), 'run', str(core), '--config', str(state / 'config.toml'),
+    return [str(runtime(build, profile)), 'run', str(core), '--config', str(state / 'config.toml'),
             '--publisher-keys', str(state / 'development-publisher.json'),
             '--trust-store', str(state / 'trust.toml'), '--verify-weights', '--offline',
             '--gpus', '0', '--host', '127.0.0.1', '--no-advertise', '--port', str(port),
@@ -152,7 +183,7 @@ def serve_command(state, build, core, profile, port):
             '--kv-cache-limit', str(number('CONTEXT', 1048576, 4096, 4194304)), '--kv-cache-extend', 'off',
             '--prefix-cache-memory', f'{cache}G' if cache else '0',
             '--mtp-draft-tokens', str(selected.drafts),
-            *(['--no-mtp-adaptive-verification'] if selected.fixed_verification else [])]
+            *(['--no-mtp-adaptive-verification'] if selected.verification == 'fixed' else [])]
 
 
 def stop(state):
@@ -202,6 +233,8 @@ Profiles sharing one core (numbers are maximum MTP draft tokens):
   draft 3, deep 7                 NVFP4 draft head only
   gdp 3, gdp-deep 7               also quantize target GDP to MXFP8 (lossy)
   draft-fixed 3, gdp-fixed 3      experimental: disable adaptive verification
+  gdp-aware 3                     experimental: favor wider verification at batch four
+                                  with a separate release binary and the same GDP core
 
 Use .env.example for overrides. Set PREPARE=0 to require an existing core.
 Compare: python3.12 tools/bench.py --case retrieval --label control''')
@@ -232,6 +265,10 @@ Compare: python3.12 tools/bench.py --case retrieval --label control''')
     auto = number('PREPARE', 1, 0, 1)
     build = state / 'build' / stack.BUILD_ID
     export = PROFILES[args.profile].core
+    binary = runtime(build, args.profile)
+    aware = PROFILES[args.profile].verification == 'aware'
+    if aware:
+        print(f'Adaptive prefix survival, max batch:alpha = {BATCH_ALPHA}. Runtime: {binary}', flush=True)
     config = configuration(state)
     flags = ['export', 'nemochonk-heretic', '--config', str(state / 'config.toml'), *export.flags()]
     digest = hashlib.sha256(json.dumps([stack.BUILD_ID, stack.MODEL, flags], sort_keys=True).encode())
@@ -250,6 +287,8 @@ Compare: python3.12 tools/bench.py --case retrieval --label control''')
         return
     if start and not auto and not marker.is_file():
         raise RuntimeError('No matching prepared core. Run scripts/prepare.sh for this profile first.')
+    if start and not auto and aware and not binary.is_file():
+        raise RuntimeError('Missing aware runtime. Run scripts/prepare.sh --profile gdp-aware first.')
     state.mkdir(mode=0o700, exist_ok=True, parents=True)
     lockfile = state / 'server.lock'
     if not lockfile.exists() and any(state.iterdir()):
@@ -272,6 +311,8 @@ Compare: python3.12 tools/bench.py --case retrieval --label control''')
         if args.plan:
             return
         core = core_path(state, marker.read_text().rstrip('\n'))
+        if aware and not binary.is_file():
+            prepare_aware(state, build, binary, lock)
         if not start:
             print(f'Core ready: {core}')
             return

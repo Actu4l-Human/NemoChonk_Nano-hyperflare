@@ -12,11 +12,13 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
+import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 from bench_load import measure
 from export import verify
+import launch
 from launch import core_path
 from qualify import ask, sampling
 from workloads import Case
@@ -53,6 +55,36 @@ class Workflow(unittest.TestCase):
         self.assertNotEqual(greedy, marker('control'))
         self.assertNotEqual(greedy, marker('draft', '--greedy'))
         self.assertFalse(self.state.exists())
+
+    def test_aware_runtime_reuses_gdp_core_without_forcing_a_fixed_width(self):
+        def preview(profile):
+            run = self.cli('./start.sh', '--dry-run', '--profile', profile)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            lines = run.stdout.splitlines()
+            return next(s.split(' | ')[-1] for s in lines if ' | ' in s), lines[-1].split(' run ', 1)
+
+        marker, (stock, args) = preview('gdp')
+        aware_marker, (aware, aware_args) = preview('gdp-aware')
+        fixed_marker, (fixed, fixed_args) = preview('gdp-fixed')
+        self.assertEqual(marker, aware_marker)
+        self.assertEqual(marker, fixed_marker)
+        self.assertNotEqual(aware, stock)
+        self.assertEqual(fixed, stock)
+        self.assertEqual(aware_args, args)
+        self.assertNotIn('--no-mtp-adaptive-verification', aware_args)
+        self.assertIn('--no-mtp-adaptive-verification', fixed_args)
+        self.assertFalse(self.state.exists())
+        original = launch.runtime(self.root, 'gdp-aware')
+        with unittest.mock.patch.object(launch, 'AWARE_PATCH', launch.AWARE_PATCH + '\n'):
+            self.assertNotEqual(launch.runtime(self.root, 'gdp-aware'), original)
+
+    def test_budget_and_retrieval_controls_require_their_own_suites(self):
+        for options in [('text', '--holdout'), ('vision', '--max-tokens', '8192'), ('mmlu', '--retrieve'),
+                        ('mmlu', '--retry-capped', 'old', '--label', 'draft'),
+                        ('mmlu', '--holdout', '--retry-capped', 'old', '--max-tokens', '16384')]:
+            with self.subTest(options=options):
+                result = self.cli(sys.executable, '-EBs', 'tools/qualify.py', *options, '--receipt', 'new')
+                self.assertEqual(result.returncode, 2, result.stderr)
 
     def test_start_reuses_time_wait_port_but_rejects_live_listener(self):
         with socket.create_server(('127.0.0.1', 0)) as listener:
