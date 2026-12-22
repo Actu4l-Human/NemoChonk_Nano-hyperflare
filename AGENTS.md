@@ -20,9 +20,9 @@ The repository contains zero third-party runtime dependencies for its launcher a
   - `stack.py` — `BUILD_ID` hash, Linux `aarch64` + Python 3.12 + GB10 (`12.1`) + CUDA 13.x/CUPTI validation, pinned git fetches, `uv` verification, and `cargo build --release --locked`.
   - `export.py` — Hugging Face snapshot verification (file size, SHA-256, `Mistral5Config` tensor index/header checks, GB10 unified-memory `Host.discover()` free-DRAM adjustment) and Ignition `plan`/`export`.
   - `recipe_patches.py` — exact single-match string transforms applied only in temporary copies of `hyperflare_recipes` for `--greedy` (`top_k=1`) and GB10 SM121 (`gb10=True`) profiles.
-  - `bench.py`, `bench_load.py` — serial and 1/2/4-client closed-loop chat benchmarks against `127.0.0.1:<PORT>` with strict timing, usage, cache-counter, and draft-acceptance checks.
+  - `bench.py`, `bench_load.py`, `bench_prefix.py` — serial, 1/2/4-client closed-loop, and shared-system-prompt prefix reuse benchmarks against `127.0.0.1:<PORT>` with strict timing, usage, cache-counter, and draft-acceptance checks.
   - `qualify.py`, `mmlu_cases.py`, `quality_cases.py`, `vision_cases.py`, `retrieval.py`, `workloads.py` — offline-data preparation (`photos`) and scoring suites (`quality`, `mmlu`, `text`, `vision`, `context`).
-- `tests/` — CPU-only `unittest` modules (`test_workflow.py`, `test_recipe_patches.py`, `test_mmlu_splits.py`, `test_quality_cases.py`, `test_vision_cases.py`, `test_retrieval.py`).
+- `tests/` — CPU-only `unittest` modules (`test_workflow.py`, `test_recipe_patches.py`, `test_bench_prefix.py`, `test_mmlu_splits.py`, `test_quality_cases.py`, `test_vision_cases.py`, `test_retrieval.py`).
 
 ## Hardware & Environment Assumptions
 
@@ -32,15 +32,15 @@ The repository contains zero third-party runtime dependencies for its launcher a
 ## Verified Commands
 
 ```bash
-# Preview export and serve commands without touching disk or network
+# Preview export and serve commands without touching disk or network (default profile: gdp-fast)
 ./start.sh --dry-run
-./start.sh --dry-run --profile gdp-fast
+./start.sh --dry-run --profile draft
 
 # Check GB10 host and checkpoint metadata without downloading 63 GB weights (requires DGX Spark)
 ./scripts/prepare.sh --plan
 
 # Export signed core without starting the server (requires idle DGX Spark)
-./scripts/prepare.sh --profile control
+./scripts/prepare.sh
 
 # Start / stop managed loopback server on 127.0.0.1:8888
 ./start.sh
@@ -51,12 +51,13 @@ python3.12 -m pip install -r requirements/eval.txt
 python3.12 -m unittest discover -s tests -v
 
 # Benchmark a running local server (new receipt path required)
-python3.12 tools/bench.py --case retrieval --label control --receipt .work/bench.json
-python3.12 tools/bench_load.py --clients 4 --label control --receipt .work/load.json
+python3.12 tools/bench.py --case retrieval --label gdp-fast --receipt .work/bench.json
+python3.12 tools/bench_load.py --clients 4 --label gdp-fast --receipt .work/load.json
+python3.12 tools/bench_prefix.py --concurrency 4 --warm-queries 16 --label gdp-fast --receipt .work/prefix.json
 
 # Run qualification suites against a running server
 python3.12 tools/qualify.py photos
-python3.12 tools/qualify.py quality --label control --receipt .work/quality.jsonl
+python3.12 tools/qualify.py quality --label gdp-fast --receipt .work/quality.jsonl
 ```
 
 There is no configured linter, formatter, type checker, or package build step; do not invent commands that do not exist in the repository.

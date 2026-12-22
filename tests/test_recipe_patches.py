@@ -16,8 +16,10 @@ class RecipePatches(unittest.TestCase):
         self.assertEqual(rp.patch_digest(greedy=True), b'mistral5:top_k=1')
         base = rp.patch_digest(gb10=True)
         greedy_gb10 = rp.patch_digest(greedy=True, gb10=True)
-        self.assertNotEqual(base, b'')
-        self.assertNotEqual(base, greedy_gb10)
+        self.assertEqual(len({b'', rp.patch_digest(greedy=True), base, greedy_gb10}), 4)
+        for bad_level in ('v2', 0, 1):
+            with self.subTest(bad_level=bad_level), self.assertRaises(ValueError):
+                rp.patch_digest(gb10=bad_level)  # type: ignore[arg-type]
         original = rp.GB10_PATCHES
         try:
             rp.GB10_PATCHES = (*original[:-1], (original[-1][0], original[-1][1], original[-1][2] + '\n'))

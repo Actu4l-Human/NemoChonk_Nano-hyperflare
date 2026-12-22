@@ -585,7 +585,13 @@ GB10_PATCHES: tuple[tuple[str, str, str], ...] = (
 )
 
 
+def _validate_bool_flags(*, greedy: bool, gb10: bool) -> None:
+    if type(greedy) is not bool or type(gb10) is not bool:
+        raise ValueError(f'greedy and gb10 must be booleans, got greedy={greedy!r}, gb10={gb10!r}')
+
+
 def selected_patches(*, greedy: bool = False, gb10: bool = False) -> tuple[tuple[str, str, str], ...]:
+    _validate_bool_flags(greedy=greedy, gb10=gb10)
     patches: list[tuple[str, str, str]] = []
     if greedy:
         patches.append(GREEDY_PATCH)
@@ -595,7 +601,8 @@ def selected_patches(*, greedy: bool = False, gb10: bool = False) -> tuple[tuple
 
 
 def patch_digest(*, greedy: bool = False, gb10: bool = False) -> bytes:
-    """Return marker-digest bytes, preserving legacy stock and greedy hashes verbatim."""
+    """Return marker-digest bytes, preserving stock, greedy, and GB10 hashes verbatim."""
+    _validate_bool_flags(greedy=greedy, gb10=gb10)
     if not gb10:
         return b'mistral5:top_k=1' if greedy else b''
     payload = json.dumps(selected_patches(greedy=greedy, gb10=gb10), sort_keys=True).encode()

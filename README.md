@@ -53,7 +53,7 @@ curl -fsS http://127.0.0.1:8888/v1/chat/completions \
 To export a signed core ahead of time without starting the HTTP server:
 
 ```bash
-./scripts/prepare.sh --profile control
+./scripts/prepare.sh
 ```
 
 ## Serving & Export Profiles
@@ -62,10 +62,11 @@ Select a profile via `--profile <name>` on `./start.sh` / `./scripts/prepare.sh`
 
 | Profile | Core family | Max MTP drafts | Verification | Export & kernel details |
 |---|---|---:|---|---|
-| `control` (default) | `CONTROL` | 3 | `adaptive` | Stock target and draft head (`--mtp-draft-tokens 3 --include-no-mtp`) |
+| `gdp-fast` (default) | `GDP_FAST` | 3 | `adaptive` | Recommended GB10 speed & memory profile: `--sm121-full-moe` + MXFP8 target GDP & `--lm-head-quantization mxfp8` + `--draft-vocab-size 65536` NVFP4 draft shortlist (lossy GDP & LM head) |
+| `draft` | `DRAFT` | 3 | `adaptive` | Recommended lossless-target profile: `--draft-head-quantization nvfp4` (7-draft export capacity, original target weights) |
+| `control` | `CONTROL` | 3 | `adaptive` | Stock reference baseline: original target and draft head (`--mtp-draft-tokens 3 --include-no-mtp`) |
 | `native` | `CONTROL` | 0 | `adaptive` | Non-speculative serving on the `CONTROL` core |
 | `short` | `CONTROL` | 1 | `adaptive` | 1 MTP draft token on the `CONTROL` core |
-| `draft` | `DRAFT` | 3 | `adaptive` | `--draft-head-quantization nvfp4` (7-draft export capacity) |
 | `deep` | `DRAFT` | 7 | `adaptive` | 7 MTP draft tokens on the `DRAFT` core |
 | `draft-fixed` | `DRAFT` | 3 | `fixed` | Experimental: adds `--no-mtp-adaptive-verification` |
 | `gdp` | `GDP` | 3 | `adaptive` | NVFP4 draft head + `--gdp-quantization mxfp8` (lossy target GDP) |
@@ -73,9 +74,9 @@ Select a profile via `--profile <name>` on `./start.sh` / `./scripts/prepare.sh`
 | `gdp-fixed` | `GDP` | 3 | `fixed` | Experimental: disables adaptive verification on `GDP` |
 | `gdp-aware` | `GDP` | 3 | `aware` | Experimental: reuses `GDP` core with a separate patched `flare` binary (`mtp_adaptive_verification_alpha = "2:1,4:0.75"`) |
 | `gdp-sm121` | `GDP_SM121` | 3 | `adaptive` | Experimental GB10 overlay: `--sm121-full-moe` (all 48 SMs on GB10 TP=1) |
-| `gdp-fast` | `GDP_FAST` | 3 | `adaptive` | Experimental GB10 overlay: SM121 full MoE + `--lm-head-quantization mxfp8` + `--draft-vocab-size 65536` (lossy LM head) |
 
 - **Diagnostic greedy core:** Passing `--greedy` to `./start.sh` or `./scripts/prepare.sh` exports a separate `top_k=1` core via an isolated temporary recipe overlay without modifying the normal sampled core.
+- **Server-wide thinking budget:** Passing `--thinking-budget N` (`0..32768`, overriding `THINKING_BUDGET`) to `./start.sh` configures `thinking_token_budget` in `config.toml` so reasoning traces exceeding `N` tokens force `[/THINK]` and leave headroom for the final answer within `max_tokens`.
 
 ## Configuration (`.env`)
 
@@ -83,14 +84,14 @@ Select a profile via `--profile <name>` on `./start.sh` / `./scripts/prepare.sh`
 
 | Variable | Default | Allowed values / notes |
 |---|---|---|
-| `FLARE_PROFILE` | `control` | Any profile in the table above |
+| `FLARE_PROFILE` | `gdp-fast` | Any profile in the table above (`draft` keeps original unquantized target weights; `control` is stock reference) |
 | `PORT` | `8888` | `1..65535` (binds strictly to `127.0.0.1` with `--no-advertise`) |
 | `PARALLEL` | `4` | `1..4` (`--max-concurrency`; image concurrency is fixed at `1`) |
-| `CONTEXT` | `1048576` | `4096..4194304` shared KV cache tokens (`--kv-cache-limit`); per-request model max is `1,048,576` |
-| `PREFIX_CACHE_GIB` | `0` | `0..8` GiB host prefix cache (`--prefix-cache-memory`) |
-| `PREFIX_WORK_PERCENT` | `5` | `0..100` (`scheduler_checkpoint_extra_work_fraction = N / 100`) |
+| `CONTEXT` | `1048576` | `4096..4194304` shared KV cache tokens (`--kv-cache-limit`); per-request model max is `1,048,576` (256K recommended ceiling for unassisted exact needle retrieval) |
+| `PREFIX_CACHE_GIB` | `0` | `0..8` GiB optional host prefix spillover cache (`--prefix-cache-memory`; `0` uses in-pool GPU continuation snapshot slots) |
+| `PREFIX_WORK_PERCENT` | `25` | `0..100` (`scheduler_checkpoint_extra_work_fraction = N / 100`; `25` snapshots shared system prompts across 4096-token prefill chunks) |
 | `SCHEDULER_POLICY` | `balanced` | `balanced`, `interactive`, or `throughput` |
-| `THINKING_BUDGET` | `0` | `0..32768` (`0` disables; `>0` sets `thinking_token_budget` in `config.toml`) |
+| `THINKING_BUDGET` | `0` | `0..32768` (`0` disables; `>0` sets `thinking_token_budget` in `config.toml`, e.g. `3584` under `4096` `max_tokens`) |
 | `PREPARE` | `1` | `1` auto-prepares missing core/runtime; `0` requires an existing prepared core |
 | `HF_HUB_OFFLINE` | `0` | `0` or `1`; `1` forbids setup and Hugging Face downloads |
 | `STATE_DIR` | `$XDG_STATE_HOME/nemochonk-nano-hyperflare` or `~/.local/state/nemochonk-nano-hyperflare` | Absolute non-symlink directory owned by current user with mode `0700` (must be dedicated/empty on first run; holds local development signing key, trust store, build cache, and exported cores) |
@@ -106,13 +107,16 @@ All evaluation tools target a running loopback Flare server (default `--port 888
 
 ```bash
 # Serial native chat latency, decode tok/s, and MTP draft acceptance (arithmetic | retrieval | json | code)
-python3.12 tools/bench.py --case retrieval --label control --receipt .work/bench-control.json
+python3.12 tools/bench.py --case retrieval --label gdp-fast --receipt .work/bench-gdp-fast.json
 
 # Warm prefix-cache benchmark (reuses one cache_salt across warmup + measured runs)
 python3.12 tools/bench.py --case json --repeat-prefix --warmup 1 --runs 5 --receipt .work/bench-cached.json
 
 # Closed-loop concurrent client load (1, 2, or 4 clients x 4 cases each; rejects prompt cache hits)
-python3.12 tools/bench_load.py --clients 4 --label control --receipt .work/load-c4.json
+python3.12 tools/bench_load.py --clients 4 --label gdp-fast --receipt .work/load-c4.json
+
+# Shared-system-prompt prefix checkpointing benchmark (1 cold seed + distinct warm queries at c=1, 2, or 4)
+python3.12 tools/bench_prefix.py --concurrency 4 --warm-queries 16 --label gdp-fast --receipt .work/prefix-c4.json
 ```
 
 ### Quality, Vision, MMLU-Pro, and Long-Context Qualification
@@ -132,15 +136,15 @@ With `./start.sh` running, score individual or combined suites:
 
 ```bash
 # Combined quality suite: 168 MMLU-Pro items + 35 deterministic text checks + 16 vision probes
-python3.12 tools/qualify.py quality --label control --receipt .work/quality.jsonl
+python3.12 tools/qualify.py quality --label gdp-fast --receipt .work/quality.jsonl
 
 # Individual suites: text | vision | mmlu
-python3.12 tools/qualify.py text --label control --receipt .work/text.jsonl
-python3.12 tools/qualify.py vision --label control --receipt .work/vision.jsonl
-python3.12 tools/qualify.py mmlu --label control --holdout --max-tokens 16384 --receipt .work/mmlu-holdout.jsonl
+python3.12 tools/qualify.py text --label gdp-fast --receipt .work/text.jsonl
+python3.12 tools/qualify.py vision --label gdp-fast --receipt .work/vision.jsonl
+python3.12 tools/qualify.py mmlu --label gdp-fast --holdout --max-tokens 16384 --receipt .work/mmlu-holdout.jsonl
 
 # Retry only length-truncated rows from a 4096-token MMLU baseline with matching label, workers, and seed
-python3.12 tools/qualify.py mmlu --label control --retry-capped .work/quality.jsonl --max-tokens 8192 --receipt .work/mmlu-retry.jsonl
+python3.12 tools/qualify.py mmlu --label gdp-fast --retry-capped .work/quality.jsonl --max-tokens 8192 --receipt .work/mmlu-retry.jsonl
 
 # Long-context needle retrieval up to ~1.04M tokens (optional --retrieve for 4x64-line lexical retrieval)
 python3.12 tools/qualify.py context --sizes 524288 --positions 50 --retrieve --receipt .work/context-512k.jsonl
@@ -176,6 +180,7 @@ python3.12 -m unittest discover -s tests -v
 │   ├── recipe_patches.py        # Immutable temp-dir overlays for --greedy and GB10 SM121 profiles
 │   ├── bench.py                 # Serial chat benchmark and native timing/usage/draft validation
 │   ├── bench_load.py            # 1/2/4-client closed-loop throughput benchmark
+│   ├── bench_prefix.py          # Serial and concurrent shared-system-prompt prefix reuse benchmark
 │   ├── qualify.py               # Scoring harness for quality, mmlu, text, vision, and context suites
 │   ├── mmlu_cases.py            # Category-balanced MMLU-Pro loader, SHA-256 check, and capped-retry filter
 │   ├── quality_cases.py         # 35 deterministic text reasoning/code/instruction checks

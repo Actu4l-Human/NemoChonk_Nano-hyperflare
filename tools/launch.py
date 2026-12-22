@@ -54,6 +54,8 @@ PROFILES = {
     'gdp-sm121': Profile(GDP_SM121, 3),
     'gdp-fast': Profile(GDP_FAST, 3),
 }
+DEFAULT_PROFILE = 'gdp-fast'
+DEFAULT_PREFIX_WORK_PERCENT = 25
 
 # Helios scores prefix survival as p**alpha. Keep the ordinary forecast for batches 1 and 2.
 BATCH_ALPHA = '2:1,4:0.75'
@@ -108,12 +110,20 @@ def scheduler_policy():
     return policy
 
 
-def configuration(state):
+def resolve_thinking_budget(cli_value=None):
+    if cli_value is not None:
+        if not 0 <= cli_value <= 32768:
+            raise ValueError('--thinking-budget must be an integer in 0..32768')
+        return cli_value
+    return number('THINKING_BUDGET', 0, 0, 32768)
+
+
+def configuration(state, *, thinking_budget=None):
     paths = {'hub_cache': state / 'hf/hub', 'kernel_cache': state / 'kernels' / stack.BUILD_ID,
              'core_cache': state / 'cores'}
     settings = ''.join(f'{name} = {json.dumps(str(path), ensure_ascii=False)}\n' for name, path in paths.items())
-    fraction = number('PREFIX_WORK_PERCENT', 5, 0, 100) / 100
-    thinking = number('THINKING_BUDGET', 0, 0, 32768)
+    fraction = number('PREFIX_WORK_PERCENT', DEFAULT_PREFIX_WORK_PERCENT, 0, 100) / 100
+    thinking = resolve_thinking_budget(thinking_budget)
     budget = f'thinking_token_budget = {thinking}\n' if thinking else ''
     return (f'[server]\nscheduler_checkpoint_extra_work_fraction = {fraction}\n{budget}'
             f'[memory]\nreserve = "8G"\n[paths]\n{settings}')
@@ -239,24 +249,27 @@ Run ./stop.sh from a second shell to stop the server. Keep the state directory
 private: it contains your development signing key.
 
 Profiles sharing one core (numbers are maximum MTP draft tokens):
-  native 0, short 1, control 3    original target and draft head
-  draft 3, deep 7                 NVFP4 draft head only
-  gdp 3, gdp-deep 7               also quantize target GDP to MXFP8 (lossy)
+  gdp-fast 3 (default)            recommended GB10 speed profile: SM121 full MoE
+                                  + MXFP8 target GDP & LM head + 65,536-token NVFP4
+                                  draft shortlist (lossy GDP & LM head)
+  draft 3, deep 7                 recommended lossless-target profile: NVFP4 draft head
+  native 0, short 1, control 3    reference baseline: original target and draft head
+  gdp 3, gdp-deep 7               NVFP4 draft head + MXFP8 target GDP (lossy)
   draft-fixed 3, gdp-fixed 3      experimental: disable adaptive verification
   gdp-aware 3                     experimental: favor wider verification at batch four
                                   with a separate release binary and the same GDP core
   gdp-sm121 3                     experimental: give routed MoE all 48 SMs on GB10 TP=1
-  gdp-fast 3                      experimental: SM121 full MoE + MXFP8 target LM head
-                                  + 65,536-token NVFP4 draft shortlist (lossy LM head)
 
 Use .env.example for overrides. Set PREPARE=0 to require an existing core.
-Compare: python3.12 tools/bench.py --case retrieval --label control''')
+Compare: python3.12 tools/bench.py --case retrieval --label gdp-fast''')
     parser.add_argument('action', choices=('start', 'stop', 'prepare'))
-    parser.add_argument('--profile', default=os.getenv('FLARE_PROFILE', 'control'), choices=PROFILES)
+    parser.add_argument('--profile', default=os.getenv('FLARE_PROFILE', DEFAULT_PROFILE), choices=PROFILES)
     parser.add_argument('--greedy', action='store_true', help='use a separate top-k 1 export for diagnostics; '
                         'fresh runs can still produce different token sequences')
     parser.add_argument('--dry-run', action='store_true', help='preview only, no writes or downloads')
     parser.add_argument('--plan', action='store_true', help='run Ignition planning and metadata checks without weights')
+    parser.add_argument('--thinking-budget', type=int, default=None,
+                        help='server-wide thinking_token_budget in 0..32768 (0 disables; overrides THINKING_BUDGET)')
     args = parser.parse_args()
     home = Path(os.getenv('XDG_STATE_HOME') or Path.home() / '.local/state')
     state = Path(os.getenv('STATE_DIR', home / 'nemochonk-nano-hyperflare'))
@@ -268,7 +281,7 @@ Compare: python3.12 tools/bench.py --case retrieval --label control''')
         if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700 or not state.is_dir():
             raise ValueError('STATE_DIR must be a private directory you own (chmod 700)')
     if args.action == 'stop':
-        if args.plan or args.dry_run or args.greedy:
+        if args.plan or args.dry_run or args.greedy or args.thinking_budget is not None:
             parser.error('stop takes no planning options')
         return stop(state)
     if args.profile not in PROFILES:
@@ -282,7 +295,10 @@ Compare: python3.12 tools/bench.py --case retrieval --label control''')
     aware = PROFILES[args.profile].verification == 'aware'
     if aware:
         print(f'Adaptive prefix survival, max batch:alpha = {BATCH_ALPHA}. Runtime: {binary}', flush=True)
-    config = configuration(state)
+    thinking = resolve_thinking_budget(args.thinking_budget)
+    if thinking:
+        print(f'Server thinking_token_budget = {thinking} tokens.', flush=True)
+    config = configuration(state, thinking_budget=args.thinking_budget)
     flags = ['export', 'nemochonk-heretic', '--config', str(state / 'config.toml'), *export.flags()]
     digest = hashlib.sha256(json.dumps([stack.BUILD_ID, stack.MODEL, flags], sort_keys=True).encode())
     digest.update((stack.ROOT / 'tools/export.py').read_bytes())

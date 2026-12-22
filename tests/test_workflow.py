@@ -97,6 +97,18 @@ class Workflow(unittest.TestCase):
         self.assertIn('--scheduler-policy interactive', fast_serve)
         self.assertNotIn('--no-mtp-adaptive-verification', sm_serve)
 
+        default_run = self.cli('./start.sh', '--dry-run', FLARE_PROFILE=launch.DEFAULT_PROFILE)
+        self.assertEqual(default_run.returncode, 0, default_run.stderr)
+        self.assertEqual(launch.DEFAULT_PROFILE, 'gdp-fast')
+        self.assertEqual(launch.DEFAULT_PREFIX_WORK_PERCENT, 25)
+        self.assertIn(f' | {launch.DEFAULT_PROFILE} | {fast_marker}', default_run.stdout)
+        self.assertIn('scheduler_checkpoint_extra_work_fraction = 0.25\n', launch.configuration(self.state))
+        os.environ['PREFIX_WORK_PERCENT'] = '5'
+        try:
+            self.assertIn('scheduler_checkpoint_extra_work_fraction = 0.05\n', launch.configuration(self.state))
+        finally:
+            os.environ.pop('PREFIX_WORK_PERCENT', None)
+
         bad = self.cli('./start.sh', '--dry-run', SCHEDULER_POLICY='fifo')
         self.assertNotEqual(bad.returncode, 0)
         os.environ['THINKING_BUDGET'] = '3584'
@@ -120,6 +132,18 @@ class Workflow(unittest.TestCase):
             with self.subTest(options=options):
                 result = self.cli(sys.executable, '-EBs', 'tools/qualify.py', *options, '--receipt', 'new')
                 self.assertEqual(result.returncode, 2, result.stderr)
+
+    def test_cli_thinking_budget_validates_bounds_and_overrides_env(self):
+        ok = self.cli('./start.sh', '--dry-run', '--profile', 'gdp-fast', '--thinking-budget', '3584',
+                      THINKING_BUDGET='1024')
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn('Server thinking_token_budget = 3584 tokens.', ok.stdout)
+        for bad in (['./start.sh', '--dry-run', '--thinking-budget', '-1'],
+                    ['./start.sh', '--dry-run', '--thinking-budget', '32769'],
+                    ['./stop.sh', '--thinking-budget', '3584']):
+            with self.subTest(bad=bad):
+                res = self.cli(*bad)
+                self.assertNotEqual(res.returncode, 0)
 
     def test_start_reuses_time_wait_port_but_rejects_live_listener(self):
         with socket.create_server(('127.0.0.1', 0)) as listener:
