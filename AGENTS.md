@@ -1,0 +1,73 @@
+# AGENTS.md
+
+## Project Overview
+
+`NemoChonk_Nano-hyperflare` prepares, locally signs, serves, and evaluates `synthetic0x/NemoChonk-Nano-95B-A7B-Heretic` (pinned revision `10de1c683c072e9aa50965cd629faad8e1e76a1c`) on a single **NVIDIA DGX Spark (GB10 / SM121, GPU 0)** using pinned **NVIDIA Hyperflare** (`NVIDIA/hyperflare-inference` + `local-inference-lab/hyperflare-recipes` Mistral 5 recipe).
+
+The repository contains zero third-party runtime dependencies for its launcher and microbenchmarks (pure Python 3.12 standard library). Heavy build/export dependencies (`ignition[prepare]`, `torch` cu132, `flare` Rust CLI) are installed into isolated subdirectories under `$STATE_DIR/build/<BUILD_ID>`.
+
+## Directory & File Map
+
+- `start.sh`, `stop.sh`, `scripts/prepare.sh` — thin Bash entrypoints invoking `python3.12 -EBs tools/launch.py <start|stop|prepare> "$@"`.
+- `.env.example` — template for literal `KEY=value` overrides (`.env` is gitignored).
+- `requirements/`
+  - `model.json` — pinned Hugging Face repository, revision, exact byte sizes, and SHA-256 digests for all 9 checkpoint files (~63.3 GB).
+  - `sources.json` — pinned Git commits for `engine` (`NVIDIA/hyperflare-inference`), `recipes` (`local-inference-lab/hyperflare-recipes`), and `uv` ARM64 tarball URL + SHA-256.
+  - `pyproject.toml`, `uv.lock` — locked Python 3.12 `linux`/`aarch64` environment definitions (`exporter` full sync vs `planner` `--only-group plan`).
+  - `eval.txt` — external evaluation dependencies (`duckdb==1.4.3`, `pillow==12.1.1`) used only by `tools/qualify.py` MMLU/vision suites.
+- `tools/`
+  - `launch.py` — `.env` parser, `STATE_DIR` ownership/mode (`0700`) and `flock` enforcement, `PROFILES` registry (`control`, `native`, `short`, `draft`, `deep`, `draft-fixed`, `gdp`, `gdp-deep`, `gdp-fixed`, `gdp-aware`, `gdp-sm121`, `gdp-fast`), core digest calculation, `aware` Rust binary patching, `os.execve` server handoff, and `pidfd`-verified `stop`.
+  - `stack.py` — `BUILD_ID` hash, Linux `aarch64` + Python 3.12 + GB10 (`12.1`) + CUDA 13.x/CUPTI validation, pinned git fetches, `uv` verification, and `cargo build --release --locked`.
+  - `export.py` — Hugging Face snapshot verification (file size, SHA-256, `Mistral5Config` tensor index/header checks, GB10 unified-memory `Host.discover()` free-DRAM adjustment) and Ignition `plan`/`export`.
+  - `recipe_patches.py` — exact single-match string transforms applied only in temporary copies of `hyperflare_recipes` for `--greedy` (`top_k=1`) and GB10 SM121 (`gb10=True`) profiles.
+  - `bench.py`, `bench_load.py` — serial and 1/2/4-client closed-loop chat benchmarks against `127.0.0.1:<PORT>` with strict timing, usage, cache-counter, and draft-acceptance checks.
+  - `qualify.py`, `mmlu_cases.py`, `quality_cases.py`, `vision_cases.py`, `retrieval.py`, `workloads.py` — offline-data preparation (`photos`) and scoring suites (`quality`, `mmlu`, `text`, `vision`, `context`).
+- `tests/` — CPU-only `unittest` modules (`test_workflow.py`, `test_recipe_patches.py`, `test_mmlu_splits.py`, `test_quality_cases.py`, `test_vision_cases.py`, `test_retrieval.py`).
+
+## Hardware & Environment Assumptions
+
+- **Serving/export target:** Linux `aarch64` on NVIDIA DGX Spark with GPU 0 = GB10 (`compute_cap` `12.1`), Python 3.12 (`python3.12`), CUDA 13.x with CUPTI headers and `libcupti.so`, Rust 1.88+ (`cargo`, `rustc`), `git`, `cmake`, `ninja`, `pkg-config`, `protoc`, `c++`, `make`, `libssl-dev`, `liburing-dev`.
+- **Unit tests:** Run on Linux/POSIX with `python3.12` (note: `tests/test_workflow.py` executes `./start.sh`, `./stop.sh`, and `./scripts/prepare.sh` via `bash`, uses `fcntl`/`os.pidfd_open` paths on Linux, and requires `duckdb` + `pillow` from `requirements/eval.txt` for `test_mmlu_splits.py` and `test_vision_cases.py`).
+
+## Verified Commands
+
+```bash
+# Preview export and serve commands without touching disk or network
+./start.sh --dry-run
+./start.sh --dry-run --profile gdp-fast
+
+# Check GB10 host and checkpoint metadata without downloading 63 GB weights (requires DGX Spark)
+./scripts/prepare.sh --plan
+
+# Export signed core without starting the server (requires idle DGX Spark)
+./scripts/prepare.sh --profile control
+
+# Start / stop managed loopback server on 127.0.0.1:8888
+./start.sh
+./stop.sh
+
+# Run CPU unit tests (install requirements/eval.txt first so MMLU and vision unit tests run)
+python3.12 -m pip install -r requirements/eval.txt
+python3.12 -m unittest discover -s tests -v
+
+# Benchmark a running local server (new receipt path required)
+python3.12 tools/bench.py --case retrieval --label control --receipt .work/bench.json
+python3.12 tools/bench_load.py --clients 4 --label control --receipt .work/load.json
+
+# Run qualification suites against a running server
+python3.12 tools/qualify.py photos
+python3.12 tools/qualify.py quality --label control --receipt .work/quality.jsonl
+```
+
+There is no configured linter, formatter, type checker, or package build step; do not invent commands that do not exist in the repository.
+
+## Coding Conventions & Invariants
+
+- **Strict `.env` parsing:** `tools/launch.py:configure()` accepts only the allowlisted keys in `.env.example` as literal `KEY=value` lines (no quotes, variable expansion, or inline comments). When adding a knob, update `configure()`, `.env.example`, `README.md`, and `tests/test_workflow.py` together.
+- **Core cache isolation:** Core marker names (`state / f'core-{digest[:24]}'`) hash `stack.BUILD_ID`, `stack.MODEL`, Ignition export flags, `tools/export.py` bytes, and `recipe_patches.patch_digest(...)`. Any change that alters exported graph semantics must participate in that digest so incompatible cores are never silently reused.
+- **Immutable pinned sources:** Never mutate `$STATE_DIR/build/<BUILD_ID>/recipes` or `engine` in place. Recipe overlays in `tools/recipe_patches.py` and the `gdp-aware` binary build in `tools/launch.py:prepare_aware()` copy source trees into `tempfile.TemporaryDirectory` first and assert exact single-match anchors.
+- **Process & state safety:**
+  - `STATE_DIR` must be an absolute, non-symlink directory owned by `os.getuid()` with mode `0o700`, and empty on first initialization (guarded by `server.lock`).
+  - `stop()` verifies `/proc/<pid>/exe` and `/proc/<pid>/fd/<lock>` via `os.pidfd_open` before sending `SIGTERM` — never weaken this check to raw PID signaling.
+  - Server binds strictly to `127.0.0.1` (`--host 127.0.0.1 --no-advertise --verify-weights --offline`).
+- **Receipt hygiene:** Benchmark and qualification tools open `--receipt` with mode `'x'` (never clobbering prior runs) and omit prompt/completion text by default so private transcripts and secrets are not leaked into artifacts. Keep `.work/`, `.env`, and `STATE_DIR` out of Git.

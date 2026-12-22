@@ -1,0 +1,186 @@
+# NemoChonk Nano Heretic on DGX Spark (NVIDIA Hyperflare)
+
+Single-GPU local launcher, signed core exporter, and qualification suite for serving [`synthetic0x/NemoChonk-Nano-95B-A7B-Heretic`](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic/tree/10de1c683c072e9aa50965cd629faad8e1e76a1c) on one **NVIDIA DGX Spark (GB10 / SM121, GPU 0)** behind an OpenAI-compatible loopback endpoint (`http://127.0.0.1:8888/v1`).
+
+`scripts/prepare.sh` and `./start.sh` bootstrap an isolated build tree from pinned `NVIDIA/hyperflare-inference` and `local-inference-lab/hyperflare-recipes` commits, verify all checkpoint shard sizes and SHA-256 digests against [`requirements/model.json`](requirements/model.json), export and locally sign a GPU-specific core via Ignition, and serve it with native Rust `flare`.
+
+Review the model license, publisher fingerprint, and usage terms in your terminal on first launch.
+
+## Hardware & Software Prerequisites
+
+- **Host hardware:** NVIDIA DGX Spark with a **GB10 (`sm_121`, compute capability `12.1`)** on GPU 0 (`linux` / `aarch64`), an idle GPU (`--memory-limit 100G` with `[memory] reserve = "8G"`), and disk space for ~63.3 GB of safetensors shards plus the compiled core, build dependencies, staging directories, and caches.
+- **OS & Python:** Linux ARM64 (`aarch64`) with **Python 3.12** (`python3.12` + development headers).
+- **CUDA & native build tools:**
+  - CUDA 13.x toolkit (`CUDA_HOME`, default `/usr/local/cuda`) including `nvcc` and **CUPTI** headers/libraries (`cupti.h` and `libcupti.so`).
+  - Rust 1.88+ (`cargo`, `rustc`), `git`, `nvidia-smi`, `cmake`, `ninja`, `pkg-config`, `protoc`, `c++`, `make`, plus `libssl-dev` and `liburing-dev`.
+  - Note: `--plan` mode (`scripts/prepare.sh --plan`) checks host architecture, Python 3.12, `git`, `nvidia-smi` (GB10 SM121), and Hugging Face checkpoint/tensor metadata without compiling the exporter or downloading the 63 GB weight shards.
+
+## Quick Start
+
+```bash
+# Optional: copy and customize literal KEY=value overrides
+cp .env.example .env
+chmod 600 .env
+
+# 1. Preview resolved Ignition export and Flare serve commands (no writes or downloads)
+./start.sh --dry-run
+
+# 2. Optional preflight: check GB10 and remote/cached checkpoint tensor metadata without weights
+./scripts/prepare.sh --plan
+
+# 3. Build exporter + Flare, export & sign the core (if missing), and serve on 127.0.0.1:8888
+./start.sh
+```
+
+In a second terminal, query the OpenAI-compatible chat endpoint and stop the managed server when finished:
+
+```bash
+curl -fsS http://127.0.0.1:8888/v1/models
+
+curl -fsS http://127.0.0.1:8888/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "NemoChonk-Nano-95B-A7B-Heretic",
+    "messages": [{"role": "user", "content": "Compute (437 * 83) - (126 * 17). Reply with only the integer."}],
+    "reasoning_effort": "low",
+    "max_tokens": 1024
+  }'
+
+# Gracefully stop the managed Flare server (verifies PID, binary, and server.lock via pidfd)
+./stop.sh
+```
+
+To export a signed core ahead of time without starting the HTTP server:
+
+```bash
+./scripts/prepare.sh --profile control
+```
+
+## Serving & Export Profiles
+
+Select a profile via `--profile <name>` on `./start.sh` / `./scripts/prepare.sh` or `FLARE_PROFILE=<name>` in `.env`. Profiles sharing the same `Export` definition reuse one signed core; profiles with distinct export flags or GB10 recipe overlays produce separate core markers (`$STATE_DIR/core-<digest>`).
+
+| Profile | Core family | Max MTP drafts | Verification | Export & kernel details |
+|---|---|---:|---|---|
+| `control` (default) | `CONTROL` | 3 | `adaptive` | Stock target and draft head (`--mtp-draft-tokens 3 --include-no-mtp`) |
+| `native` | `CONTROL` | 0 | `adaptive` | Non-speculative serving on the `CONTROL` core |
+| `short` | `CONTROL` | 1 | `adaptive` | 1 MTP draft token on the `CONTROL` core |
+| `draft` | `DRAFT` | 3 | `adaptive` | `--draft-head-quantization nvfp4` (7-draft export capacity) |
+| `deep` | `DRAFT` | 7 | `adaptive` | 7 MTP draft tokens on the `DRAFT` core |
+| `draft-fixed` | `DRAFT` | 3 | `fixed` | Experimental: adds `--no-mtp-adaptive-verification` |
+| `gdp` | `GDP` | 3 | `adaptive` | NVFP4 draft head + `--gdp-quantization mxfp8` (lossy target GDP) |
+| `gdp-deep` | `GDP` | 7 | `adaptive` | 7 MTP draft tokens on the `GDP` core |
+| `gdp-fixed` | `GDP` | 3 | `fixed` | Experimental: disables adaptive verification on `GDP` |
+| `gdp-aware` | `GDP` | 3 | `aware` | Experimental: reuses `GDP` core with a separate patched `flare` binary (`mtp_adaptive_verification_alpha = "2:1,4:0.75"`) |
+| `gdp-sm121` | `GDP_SM121` | 3 | `adaptive` | Experimental GB10 overlay: `--sm121-full-moe` (all 48 SMs on GB10 TP=1) |
+| `gdp-fast` | `GDP_FAST` | 3 | `adaptive` | Experimental GB10 overlay: SM121 full MoE + `--lm-head-quantization mxfp8` + `--draft-vocab-size 65536` (lossy LM head) |
+
+- **Diagnostic greedy core:** Passing `--greedy` to `./start.sh` or `./scripts/prepare.sh` exports a separate `top_k=1` core via an isolated temporary recipe overlay without modifying the normal sampled core.
+
+## Configuration (`.env`)
+
+`.env` is parsed strictly as literal `KEY=value` lines (no quotes, shell expansion, or unknown keys). Exported environment variables take precedence over `.env`.
+
+| Variable | Default | Allowed values / notes |
+|---|---|---|
+| `FLARE_PROFILE` | `control` | Any profile in the table above |
+| `PORT` | `8888` | `1..65535` (binds strictly to `127.0.0.1` with `--no-advertise`) |
+| `PARALLEL` | `4` | `1..4` (`--max-concurrency`; image concurrency is fixed at `1`) |
+| `CONTEXT` | `1048576` | `4096..4194304` shared KV cache tokens (`--kv-cache-limit`); per-request model max is `1,048,576` |
+| `PREFIX_CACHE_GIB` | `0` | `0..8` GiB host prefix cache (`--prefix-cache-memory`) |
+| `PREFIX_WORK_PERCENT` | `5` | `0..100` (`scheduler_checkpoint_extra_work_fraction = N / 100`) |
+| `SCHEDULER_POLICY` | `balanced` | `balanced`, `interactive`, or `throughput` |
+| `THINKING_BUDGET` | `0` | `0..32768` (`0` disables; `>0` sets `thinking_token_budget` in `config.toml`) |
+| `PREPARE` | `1` | `1` auto-prepares missing core/runtime; `0` requires an existing prepared core |
+| `HF_HUB_OFFLINE` | `0` | `0` or `1`; `1` forbids setup and Hugging Face downloads |
+| `STATE_DIR` | `$XDG_STATE_HOME/nemochonk-nano-hyperflare` or `~/.local/state/nemochonk-nano-hyperflare` | Absolute non-symlink directory owned by current user with mode `0700` (must be dedicated/empty on first run; holds local development signing key, trust store, build cache, and exported cores) |
+| `CUDA_HOME` | `/usr/local/cuda` | Path to CUDA 13.x toolkit with `bin/nvcc` and CUPTI |
+
+> **Security note:** Keep `STATE_DIR` private (`chmod 0700`) and never commit or share it — it stores your local development signing key (`development-publisher.json`) and `trust.toml`.
+
+## Benchmarking & Qualification
+
+All evaluation tools target a running loopback Flare server (default `--port 8888`) and write receipts exclusively to new files (`open(..., 'x')`) without storing raw prompt/answer transcripts unless explicitly requested (`--save-answers` in `qualify.py`).
+
+### Serial & Concurrent Microbenchmarks
+
+```bash
+# Serial native chat latency, decode tok/s, and MTP draft acceptance (arithmetic | retrieval | json | code)
+python3.12 tools/bench.py --case retrieval --label control --receipt .work/bench-control.json
+
+# Warm prefix-cache benchmark (reuses one cache_salt across warmup + measured runs)
+python3.12 tools/bench.py --case json --repeat-prefix --warmup 1 --runs 5 --receipt .work/bench-cached.json
+
+# Closed-loop concurrent client load (1, 2, or 4 clients x 4 cases each; rejects prompt cache hits)
+python3.12 tools/bench_load.py --clients 4 --label control --receipt .work/load-c4.json
+```
+
+### Quality, Vision, MMLU-Pro, and Long-Context Qualification
+
+Prepare evaluation dependencies and datasets outside the serving environment once:
+
+```bash
+python3.12 -m pip install -r requirements/eval.txt
+hf download TIGER-Lab/MMLU-Pro data/test-00000-of-00001.parquet \
+  --repo-type dataset \
+  --revision b189ec765aa7ed75c8acfea42df31fdae71f97be \
+  --local-dir .work/eval-data/mmlu
+python3.12 tools/qualify.py photos
+```
+
+With `./start.sh` running, score individual or combined suites:
+
+```bash
+# Combined quality suite: 168 MMLU-Pro items + 35 deterministic text checks + 16 vision probes
+python3.12 tools/qualify.py quality --label control --receipt .work/quality.jsonl
+
+# Individual suites: text | vision | mmlu
+python3.12 tools/qualify.py text --label control --receipt .work/text.jsonl
+python3.12 tools/qualify.py vision --label control --receipt .work/vision.jsonl
+python3.12 tools/qualify.py mmlu --label control --holdout --max-tokens 16384 --receipt .work/mmlu-holdout.jsonl
+
+# Retry only length-truncated rows from a 4096-token MMLU baseline with matching label, workers, and seed
+python3.12 tools/qualify.py mmlu --label control --retry-capped .work/quality.jsonl --max-tokens 8192 --receipt .work/mmlu-retry.jsonl
+
+# Long-context needle retrieval up to ~1.04M tokens (optional --retrieve for 4x64-line lexical retrieval)
+python3.12 tools/qualify.py context --sizes 524288 --positions 50 --retrieve --receipt .work/context-512k.jsonl
+```
+
+## Running Unit Tests
+
+CPU-only unit tests cover launcher dry-run behavior, profile/core markers, state-directory safety, recipe overlays, MMLU-Pro splits, quality/vision/retrieval cases, and benchmark accounting:
+
+```bash
+python3.12 -m unittest discover -s tests -v
+```
+
+## Project Structure
+
+```text
+.
+├── .env.example                 # Literal KEY=value configuration template
+├── start.sh                     # Wrapper: python3.12 -EBs tools/launch.py start "$@"
+├── stop.sh                      # Wrapper: python3.12 -EBs tools/launch.py stop "$@"
+├── scripts/
+│   └── prepare.sh               # Wrapper: python3.12 -EBs tools/launch.py prepare "$@"
+├── requirements/
+│   ├── model.json               # Pinned HF repository, revision, file sizes, and SHA-256 digests
+│   ├── sources.json             # Pinned hyperflare-inference, hyperflare-recipes, and uv digests
+│   ├── pyproject.toml           # Python 3.12 / Linux aarch64 exporter & planner dependencies
+│   ├── uv.lock                  # Frozen lockfile for isolated uv environments
+│   └── eval.txt                 # Optional offline evaluation dependencies (duckdb, pillow)
+├── tools/
+│   ├── launch.py                # Profile registry, .env parser, locking, core preparation, and flare exec
+│   ├── stack.py                 # Host/GB10/CUDA 13+CUPTI checks, source fetching, uv & cargo builds
+│   ├── export.py                # Checkpoint SHA-256 & tensor-index verification + Ignition export/plan
+│   ├── recipe_patches.py        # Immutable temp-dir overlays for --greedy and GB10 SM121 profiles
+│   ├── bench.py                 # Serial chat benchmark and native timing/usage/draft validation
+│   ├── bench_load.py            # 1/2/4-client closed-loop throughput benchmark
+│   ├── qualify.py               # Scoring harness for quality, mmlu, text, vision, and context suites
+│   ├── mmlu_cases.py            # Category-balanced MMLU-Pro loader, SHA-256 check, and capped-retry filter
+│   ├── quality_cases.py         # 35 deterministic text reasoning/code/instruction checks
+│   ├── vision_cases.py          # Synthetic PNG probes (OCR, charts, shapes) + verified CC0/public photos
+│   ├── retrieval.py             # Lexical BM25-style 64-line chunk selector for context --retrieve
+│   └── workloads.py             # Shared Case dataclass
+└── tests/                       # CPU-only unittest suite (test_*.py)
+```
