@@ -84,7 +84,6 @@ def _code(key, task, xs, ys, reference):
               'integer literals, parentheses and + - * // %.')
 
     def score(text):
-        # Bound parser depth and literal size before parsing. No powers or shifts can amplify them.
         if not isinstance(text, str) or len(text) > 128:
             return False
         text = text.strip()

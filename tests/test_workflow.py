@@ -10,12 +10,16 @@ import subprocess
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
+from bench_load import measure
 from export import verify
 from launch import core_path
+from qualify import ask, sampling
+from workloads import Case
 
 
 class Workflow(unittest.TestCase):
@@ -36,6 +40,18 @@ class Workflow(unittest.TestCase):
         self.assertIn('--mtp-draft-tokens 0', result.stdout.splitlines()[-1])
         self.assertIn('--host 127.0.0.1', result.stdout)
         self.assertNotEqual(self.cli('./start.sh', '--dry-run', PARALLEL='5').returncode, 0)
+        self.assertFalse(self.state.exists())
+
+    def test_greedy_export_never_reuses_a_sampled_core(self):
+        def marker(profile, *args):
+            result = self.cli('./start.sh', '--dry-run', '--profile', profile, *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return next(line.split(' | ')[-1] for line in result.stdout.splitlines() if ' | ' in line)
+
+        greedy = marker('control', '--greedy')
+        self.assertEqual(greedy, marker('native', '--greedy'))
+        self.assertNotEqual(greedy, marker('control'))
+        self.assertNotEqual(greedy, marker('draft', '--greedy'))
         self.assertFalse(self.state.exists())
 
     def test_start_reuses_time_wait_port_but_rejects_live_listener(self):
@@ -135,6 +151,38 @@ def response(cached=0):
                 usage=dict(prompt_tokens=80, completion_tokens=11, completion_tokens_details=dict(reasoning_tokens=3)),
                 timings=dict(prompt_n=80-cached, cache_n=cached, prompt_ms=20, predicted_n=11,
                              predicted_ms=250, draft_n=8, draft_n_accepted=4))
+
+
+class Qualification(unittest.TestCase):
+    def test_truncation_does_not_score_and_seed_respects_core(self):
+        reply = response()
+        reply['choices'][0].update(finish_reason='length', message=dict(content='48'))
+        card = dict(id=reply['model'], flare=dict(sampling_defaults=dict(top_k=1, temperature=1, seed=0)))
+        case = Case('math', 'speed', 'What is 6 times 8?', lambda text: text == '48')
+        with endpoint([reply]) as (port, requests):
+            row = ask(SimpleNamespace(port=int(port), label='local', params=sampling(card, 123),
+                                      suite='text', workers=1, save_answers=False), case)
+        self.assertFalse(row['correct'])
+        self.assertNotIn('answer', row)
+        self.assertEqual((requests[0]['top_k'], requests[0]['temperature'], requests[0]['seed']), (1, 1, 123))
+
+    def test_image_answer_without_image_tokens_is_not_a_vision_result(self):
+        reply = response()
+        reply['usage']['prompt_tokens_details'] = {'multimodal_tokens': {'image': 0}}
+        with endpoint([reply]) as (port, _):
+            with self.assertRaisesRegex(ValueError, 'image token'):
+                ask(SimpleNamespace(port=int(port), label='local', params={}, suite='vision', save_answers=False),
+                    Case('colors', 'color', 'Read the color.', bool, b'pixels'))
+
+    def test_load_retains_misses_but_rejects_cached_work(self):
+        with endpoint([response() for _ in range(4)]) as (port, _):
+            mixed = measure(int(port), 1, 0)
+        self.assertEqual(mixed['correct'], 1)
+        self.assertEqual(mixed['generated'], 44)
+        with endpoint([response(64), response(), response(), response()]) as (port, _):
+            cached = measure(int(port), 1, 0)
+        self.assertFalse(cached['valid'])
+        self.assertNotIn('aggregate_tps', cached)
 
 
 class Bench(unittest.TestCase):

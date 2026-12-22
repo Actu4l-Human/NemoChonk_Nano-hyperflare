@@ -1,4 +1,5 @@
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 import select
 import shlex
+import shutil
 import signal
 import socket
 import stat
@@ -29,13 +31,20 @@ class Export:
                 '--include-no-mtp', *self.extra]
 
 
+@dataclass(frozen=True)
+class Profile:
+    core: Export
+    drafts: int
+    fixed_verification: bool = False
+
+
 CONTROL = Export(3)
 DRAFT = Export(7, ('--draft-head-quantization', 'nvfp4'))
 GDP = Export(7, (*DRAFT.extra, '--gdp-quantization', 'mxfp8'))
 PROFILES = {
-    'control': (CONTROL, 3), 'native': (CONTROL, 0), 'short': (CONTROL, 1),
-    'draft': (DRAFT, 3), 'deep': (DRAFT, 7),
-    'gdp': (GDP, 3), 'gdp-deep': (GDP, 7),
+    'control': Profile(CONTROL, 3), 'native': Profile(CONTROL, 0), 'short': Profile(CONTROL, 1),
+    'draft': Profile(DRAFT, 3), 'deep': Profile(DRAFT, 7), 'draft-fixed': Profile(DRAFT, 3, True),
+    'gdp': Profile(GDP, 3), 'gdp-deep': Profile(GDP, 7), 'gdp-fixed': Profile(GDP, 3, True),
 }
 
 
@@ -87,22 +96,42 @@ def configuration(state):
             f'[memory]\nreserve = "8G"\n[paths]\n{settings}')
 
 
-def prepare(state, build, marker, flags, plan, lock):
+@contextmanager
+def recipe_root(build, greedy):
+    if not greedy:
+        yield build
+        return
+    # Mistral 5 records fixed sampling defaults at capture; temperature zero is clamped to one.
+    with tempfile.TemporaryDirectory(dir=build) as temp:
+        root = Path(temp)
+        package = Path('recipes/hyperflare_recipes')
+        shutil.copytree(build / package, root / package, ignore=shutil.ignore_patterns('__pycache__'))
+        recipe = root / package / 'recipes/mistral5/recipe.py'
+        source = recipe.read_text()
+        original = '    sampling_defaults=SamplingDefaults(\n        temperature=1.0,\n        top_p=1.0,\n        top_k=-1,'
+        if source.count(original) != 1:
+            raise ValueError('Unexpected Mistral 5 sampling declaration; refusing greedy export')
+        recipe.write_text(source.replace(original, original.replace('top_k=-1', 'top_k=1')))
+        yield root
+
+
+def prepare(state, build, marker, flags, plan, lock, greedy):
     python = stack.install(state, build, plan, lock)
     env = stack.environment(state)
-    env['PYTHONPATH'] = os.pathsep.join(str(build / p) for p in ('recipes', 'engine'))
     env['PATH'] = f"{python.parent}:{env['PATH']}"
     mode = 'plan' if plan else 'prepare'
     cmd = [python, '-Bs', stack.ROOT / 'tools/export.py', mode, *flags]
     entries = []
-    with subprocess.Popen(cmd, cwd=build, env=env, text=True, stdout=subprocess.PIPE,
-                          pass_fds=(lock,)) as proc:
-        for line in proc.stdout:
-            print(line, end='', flush=True)
-            if line.startswith('Exported cache entry: '):
-                entries.append(line.removeprefix('Exported cache entry: ').rstrip('\n'))
-        if proc.wait():
-            raise RuntimeError(f'Ignition {mode} failed (exit {proc.returncode})')
+    with recipe_root(build, greedy) as root:
+        env['PYTHONPATH'] = os.pathsep.join((str(root / 'recipes'), str(build / 'engine')))
+        with subprocess.Popen(cmd, cwd=root, env=env, text=True, stdout=subprocess.PIPE,
+                              pass_fds=(lock,)) as proc:
+            for line in proc.stdout:
+                print(line, end='', flush=True)
+                if line.startswith('Exported cache entry: '):
+                    entries.append(line.removeprefix('Exported cache entry: ').rstrip('\n'))
+            if proc.wait():
+                raise RuntimeError(f'Ignition {mode} failed (exit {proc.returncode})')
     if not plan:
         if len(entries) != 1:
             raise RuntimeError('Expected one Ignition cache entry; no core record changed')
@@ -112,7 +141,7 @@ def prepare(state, build, marker, flags, plan, lock):
 
 
 def serve_command(state, build, core, profile, port):
-    _, drafts = PROFILES[profile]
+    selected = PROFILES[profile]
     cache = number('PREFIX_CACHE_GIB', 0, 0, 8)
     return [str(build / 'flare'), 'run', str(core), '--config', str(state / 'config.toml'),
             '--publisher-keys', str(state / 'development-publisher.json'),
@@ -122,7 +151,8 @@ def serve_command(state, build, core, profile, port):
             '--max-concurrency', str(number('PARALLEL', 4, 1, 4)), '--memory-limit', '100G',
             '--kv-cache-limit', str(number('CONTEXT', 1048576, 4096, 4194304)), '--kv-cache-extend', 'off',
             '--prefix-cache-memory', f'{cache}G' if cache else '0',
-            '--mtp-draft-tokens', str(drafts)]
+            '--mtp-draft-tokens', str(selected.drafts),
+            *(['--no-mtp-adaptive-verification'] if selected.fixed_verification else [])]
 
 
 def stop(state):
@@ -171,11 +201,14 @@ Profiles sharing one core (numbers are maximum MTP draft tokens):
   native 0, short 1, control 3    original target and draft head
   draft 3, deep 7                 NVFP4 draft head only
   gdp 3, gdp-deep 7               also quantize target GDP to MXFP8 (lossy)
+  draft-fixed 3, gdp-fixed 3      experimental: disable adaptive verification
 
 Use .env.example for overrides. Set PREPARE=0 to require an existing core.
 Compare: python3.12 tools/bench.py --case retrieval --label control''')
     parser.add_argument('action', choices=('start', 'stop', 'prepare'))
     parser.add_argument('--profile', default=os.getenv('FLARE_PROFILE', 'control'), choices=PROFILES)
+    parser.add_argument('--greedy', action='store_true', help='use a separate top-k 1 export for diagnostics; '
+                        'fresh runs can still produce different token sequences')
     parser.add_argument('--dry-run', action='store_true', help='preview only, no writes or downloads')
     parser.add_argument('--plan', action='store_true', help='run Ignition planning and metadata checks without weights')
     args = parser.parse_args()
@@ -189,7 +222,7 @@ Compare: python3.12 tools/bench.py --case retrieval --label control''')
         if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700 or not state.is_dir():
             raise ValueError('STATE_DIR must be a private directory you own (chmod 700)')
     if args.action == 'stop':
-        if args.plan or args.dry_run:
+        if args.plan or args.dry_run or args.greedy:
             parser.error('stop takes no planning options')
         return stop(state)
     if args.profile not in PROFILES:
@@ -198,11 +231,14 @@ Compare: python3.12 tools/bench.py --case retrieval --label control''')
         raise ValueError('HF_HUB_OFFLINE must be 0 or 1')
     auto = number('PREPARE', 1, 0, 1)
     build = state / 'build' / stack.BUILD_ID
-    export, _ = PROFILES[args.profile]
+    export = PROFILES[args.profile].core
     config = configuration(state)
     flags = ['export', 'nemochonk-heretic', '--config', str(state / 'config.toml'), *export.flags()]
     digest = hashlib.sha256(json.dumps([stack.BUILD_ID, stack.MODEL, flags], sort_keys=True).encode())
     digest.update((stack.ROOT / 'tools/export.py').read_bytes())
+    if args.greedy:
+        digest.update(b'mistral5:top_k=1')
+        print('Greedy sampling: separate top-k 1 core. The normal sampled core is unchanged.', flush=True)
     marker = state / f'core-{digest.hexdigest()[:24]}'
     port = number('PORT', 8888, 1, 65535)
     start = args.action == 'start' and not args.plan
@@ -232,7 +268,7 @@ Compare: python3.12 tools/bench.py --case retrieval --label control''')
                 probe.bind(('127.0.0.1', port))
         write_atomic(state / 'config.toml', config)
         if args.plan or not marker.is_file():
-            prepare(state, build, marker, flags, args.plan, lock)
+            prepare(state, build, marker, flags, args.plan, lock, args.greedy)
         if args.plan:
             return
         core = core_path(state, marker.read_text().rstrip('\n'))

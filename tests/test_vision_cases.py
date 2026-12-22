@@ -22,7 +22,8 @@ class VisionCases(unittest.TestCase):
         for case, name in zip(cases, ('blue', 'red', 'green', 'yellow'), strict=True):
             with self.subTest(name=name), Image.open(BytesIO(case.image)) as image:
                 expected = Image.new('RGB', (384, 384), name)
-                self.assertEqual(image, expected)
+                self.assertEqual((image.mode, image.size, image.tobytes()),
+                                 (expected.mode, expected.size, expected.tobytes()))
                 self.assertTrue(case.score(f'  {name.upper()}\n'))
                 self.assertFalse(case.score(f'{name}.'))
                 self.assertFalse(case.score(f'It is {name}'))

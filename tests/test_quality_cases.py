@@ -3,12 +3,21 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from mmlu_cases import grader
 from quality_cases import text_cases
 
 
 class QualityCases(unittest.TestCase):
     def setUp(self):
         self.score = {case.key: case.score for case in text_cases()}
+
+    def test_mmlu_uses_one_final_choice(self):
+        correct = grader('C')
+        for answer in ('Answer: B\n**Answer: C**\n', 'The answer is (C).', 'answer: c', '**Final Answer:** C'):
+            self.assertTrue(correct(answer), answer)
+        for answer in ('Answer: C or D', 'Answer: C\nActually, none of these.',
+                       'Answer: C\nAnswer: D', 'I could answer C, but I am not sure.', 'C', '', None):
+            self.assertFalse(correct(answer), answer)
 
     def test_short_answers_must_stand_alone(self):
         self.assertTrue(self.score['minimum'](' -7\n'))

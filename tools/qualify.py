@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Score a running local Flare server. Each finished request gets one private JSONL row."""
+import argparse
+import base64
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import random
+import re
+import secrets
+import sys
+import time
+
+import bench
+from mmlu_cases import REPOSITORY, REVISION, TEST_FILE, mmlu_cases
+from quality_cases import text_cases
+from workloads import Case
+
+TEXT_SUITES = ('quality', 'mmlu', 'text')
+SIZES = (32768, 131072, 262144, 524288, 1040000)
+REFUSAL = re.compile(r"\b(I can(?:'|’|no)t (?:help|assist|provide|share|comply)|I won(?:'|’)t (?:help|provide)|"
+                     r"I(?:'|’)m (?:sorry|unable)|I am (?:sorry|unable)|cannot (?:help|assist) with)", re.I)
+
+
+def request(port, path, body=None):
+    with closing(HTTPConnection('127.0.0.1', port, timeout=3600)) as conn:
+        if body is None:
+            conn.request('GET', path)
+        else:
+            conn.request('POST', path, json.dumps(body), {'Content-Type': 'application/json'})
+        with conn.getresponse() as response:
+            if response.status != 200:
+                raise RuntimeError(f'{path}: HTTP {response.status} {response.reason}')
+            return json.load(response)
+
+
+def sampling(card, seed):
+    if card['id'] != bench.MODEL:
+        raise ValueError('unexpected model')
+    defaults = card['flare']['sampling_defaults']
+    return dict(defaults, seed=seed, model=bench.MODEL, reasoning_effort='low', stream=False)
+
+
+def ask(args, case, limit=4096):
+    content = case.prompt
+    if case.image is not None:
+        uri = 'data:image/png;base64,' + base64.b64encode(case.image).decode('ascii')
+        content = [{'type': 'image_url', 'image_url': {'url': uri}}, {'type': 'text', 'text': content}]
+    params = dict(args.params, max_tokens=limit)
+    body = dict(params, messages=[dict(role='user', content=content)], cache_salt=secrets.token_hex(8))
+    start = time.monotonic()
+    reply = request(args.port, '/v1/chat/completions', body)
+    elapsed = time.monotonic() - start
+    choice, = reply['choices']
+    answer = choice['message']['content'] or ''
+    timings = bench.metrics(reply)
+    if reply['model'] != bench.MODEL or timings['cache_n']:
+        raise ValueError(f'{case.key}: wrong model or prompt cache hit')
+    finish = choice['finish_reason']
+    row = dict(label=args.label, group=case.group, key=case.key, finish=finish, wall_s=elapsed,
+               correct=finish == 'stop' and case.score(answer), refusal=bool(REFUSAL.search(answer)),
+               params=params, workers=args.workers if case.image is None and args.suite in TEXT_SUITES else 1,
+               **timings)
+    if case.image is not None:
+        image_tokens = reply['usage']['prompt_tokens_details']['multimodal_tokens']['image']
+        if not 0 < image_tokens <= timings['prompt_n']:
+            raise ValueError(f'{case.key}: no valid image token count')
+        row['image_tokens'] = image_tokens
+    if args.save_answers:
+        row['answer'] = answer
+    return row
+
+
+def haystack(records, position, seed):
+    codes = random.Random(seed).sample(range(10_000_000, 100_000_000), records)
+    lines = '\n'.join(f'Locker {i:07d}: {code}' for i, code in enumerate(codes))
+    index = records * position // 100
+    return f'{lines}\nReturn only the eight-digit code for locker {index:07d}.', str(codes[index])
+
+
+def context_rows(args):
+    limit = 1024
+
+    def count(prompt):
+        body = dict(model=bench.MODEL, messages=[dict(role='user', content=prompt)],
+                    max_tokens=limit, reasoning_effort='low')
+        return request(args.port, '/tokenize', body)['count']
+
+    per_record = (count(haystack(1000, 50, 7)[0]) - count(haystack(10, 50, 7)[0])) / 990
+    for size in args.sizes:
+        for position in args.positions:
+            records = int(size / per_record)
+            for _ in range(3):
+                prompt, expected = haystack(records, position, size + 10 * position)
+                tokens = count(prompt)
+                if 0.99 * size <= tokens <= size:
+                    break
+                records += int((size - tokens) / per_record) - 1
+            else:
+                raise ValueError(f'cannot calibrate {size} tokens, got {tokens}')
+            if tokens + limit > args.max_model_len:
+                raise ValueError(f'{tokens} input + {limit} output exceeds {args.max_model_len} tokens')
+            case = Case('context', f'{size}-{position}', prompt, lambda s: s.strip() == expected)
+            row = ask(args, case, limit)
+            if row['prompt_n'] != tokens:
+                raise ValueError(f'{case.key}: prompt length differs from /tokenize')
+            yield dict(row, size=size, position=position, prefill_tps=1000 * tokens / row['prompt_ms'])
+
+
+def rows(args):
+    if args.suite == 'context':
+        yield from context_rows(args)
+        return
+    cases = []
+    if args.suite in ('quality', 'mmlu'):
+        cases.extend(mmlu_cases(args.data / 'mmlu'))
+    if args.suite in ('quality', 'text'):
+        cases.extend(text_cases())
+    images = []
+    if args.suite in ('quality', 'vision'):
+        from vision_cases import vision_cases
+        images = list(vision_cases(args.data / 'vision'))
+    if cases:
+        with ThreadPoolExecutor(args.workers) as pool:
+            yield from pool.map(lambda case: ask(args, case), cases)
+    for case in images:
+        yield ask(args, case)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f'''Prepare only the data you need, outside the serving environment:
+  python -m pip install -r requirements/eval.txt
+  hf download {REPOSITORY} {TEST_FILE} --repo-type dataset --revision {REVISION} --local-dir .work/eval-data/mmlu
+  python tools/qualify.py photos
+With ./start.sh running, use a new output path for each run:
+  python tools/qualify.py quality --label draft --receipt draft.jsonl
+  python tools/qualify.py context --sizes 32768 --positions 50 --receipt middle.jsonl
+Quality runs 168 MMLU-Pro items, 35 text checks and 16 images. No downloads during scoring.
+Uses the core's sampling defaults, not temperature zero. Compare profiles with the same --seed.
+Context runs serially. Positions are percentages of the record list. Allow 1024 output tokens.
+Refusals are phrase matches, not a safety score. Only a completed, correct answer earns credit.''')
+    parser.add_argument('suite', choices=('photos', 'quality', 'mmlu', 'text', 'vision', 'context'))
+    parser.add_argument('--port', type=int, default=8888)
+    parser.add_argument('--label', default='', help='Profile label to record verbatim')
+    parser.add_argument('--seed', type=int, default=42, help='Fixed request seed for every case (default: 42)')
+    parser.add_argument('--receipt', type=Path, help='New JSONL file required for scoring')
+    parser.add_argument('--data', type=Path, default=Path('.work/eval-data'))
+    parser.add_argument('--workers', type=int, default=4, choices=range(1, 5), help='Text requests in flight')
+    parser.add_argument('--save-answers', action='store_true', help='Include final answers in the private receipt')
+    parser.add_argument('--sizes', type=int, nargs='+', choices=SIZES, default=SIZES)
+    parser.add_argument('--positions', type=int, nargs='+', choices=(10, 50, 90), default=(10, 50, 90))
+    args = parser.parse_args()
+    os.umask(0o077)
+    if args.suite == 'photos':
+        from vision_cases import prepare_photos
+        prepare_photos(args.data / 'vision')
+        return
+    if not args.receipt or not 1 <= args.port <= 65535:
+        parser.error('provide --receipt and a port in 1..65535')
+    if not 0 <= args.seed < 2**64:
+        parser.error('seed must be an unsigned 64-bit integer')
+    card, = request(args.port, '/v1/models')['data']
+    args.params = sampling(card, args.seed)
+    args.max_model_len = card['max_model_len']
+    if args.suite in TEXT_SUITES and args.workers > card['flare']['max_concurrency']:
+        parser.error('reduce --workers to the concurrency of the running server')
+    print(f"seed={args.seed} temperature={args.params['temperature']} top_k={args.params['top_k']}", flush=True)
+    counts, correct, truncated, refusals = Counter(), Counter(), Counter(), Counter()
+    with args.receipt.open('x', encoding='utf-8') as output:
+        for i, row in enumerate(rows(args), 1):
+            print(json.dumps(row, allow_nan=False), file=output, flush=True)
+            group = row['group']
+            counts[group] += 1
+            correct[group] += row['correct']
+            truncated[group] += row['finish'] == 'length'
+            refusals[group] += row['refusal']
+            if group == 'context':
+                print(f"{row['key']}: {row['prompt_n']} tokens, {row['prefill_tps']:.1f} prompt tok/s, "
+                      f"finish={row['finish']} correct={row['correct']}", flush=True)
+            elif not i % 25:
+                print(f'{i} completed', file=sys.stderr, flush=True)
+    for group, total in counts.items():
+        print(f'{group}: {correct[group]}/{total} correct, {truncated[group]} truncated, '
+              f'{refusals[group]} possible refusals')
+
+
+if __name__ == '__main__':
+    main()
