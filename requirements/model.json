@@ -1,0 +1,15 @@
+{
+  "repository": "synthetic0x/NemoChonk-Nano-95B-A7B-Heretic",
+  "revision": "10de1c683c072e9aa50965cd629faad8e1e76a1c",
+  "files": {
+    "LICENSE.md": [3010, "6fe2ba6703c7530629e338d7e6cbb5e31a3bce8140872798fd75f21f2f70d38b"],
+    "README.md": [8694, "7a0c0a919b7df147ec5fdd99611ee170e2af68d0a27c79c49a45a136c2281b5b"],
+    "params.json": [3908, "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297"],
+    "tekken.json": [33528416, "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"],
+    "consolidated.safetensors.index.json": [5169469, "9e0350894488e0523c593261ce9a952fb89ef2c8b086ad75cba7943c848bd36c"],
+    "consolidated-00001-of-00004.safetensors": [19998636866, "5d62983294bc06844613c569e342acedc6ed39a733c95d2c2ff89fa8feffa326"],
+    "consolidated-00002-of-00004.safetensors": [19978548994, "e2bf1639f77b0cec463e1aa43210b80d6737b3af53974546f6f300fee5c21f74"],
+    "consolidated-00003-of-00004.safetensors": [19998712212, "0884eb96a2f943fcbbadb287286660d130e36cd865fc4d88fc4c5751d6a6fb2a"],
+    "consolidated-00004-of-00004.safetensors": [3314684526, "259048d286b6ba23b26c9664336be73976a7d9f296ac975420152c9a26b5bf54"]
+  }
+}

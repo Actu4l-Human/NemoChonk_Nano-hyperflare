@@ -1,0 +1,25 @@
+[project]
+name = "nemochonk-hyperflare"
+version = "0.1.0"
+requires-python = "==3.12.*"
+dependencies = [
+    "ignition[prepare]",
+]
+
+[dependency-groups]
+plan = ["cuda-bindings", "numpy", "huggingface-hub==1.33.0", "protobuf>=7.36.2,<8", "cryptography>=46,<52", "rich>=13"]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'aarch64'"]
+override-dependencies = ["nvidia-cublas==13.11.0.59"]
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu132" }
+torchvision = { index = "pytorch-cu132" }
+ignition = { path = "engine" }

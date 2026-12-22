@@ -1,0 +1,5 @@
+{
+  "engine": ["NVIDIA/hyperflare-inference", "0465581fc1950ca5a1c0dbf7bf49f09ce104474f"],
+  "recipes": ["local-inference-lab/hyperflare-recipes", "00a856af7f1e320bfe35762a10afe9957304b3cc"],
+  "uv": ["https://github.com/astral-sh/uv/releases/download/0.13.6/uv-aarch64-unknown-linux-gnu.tar.gz", "229e194255c7958d86d56e8790d969a6f74736592133f0dfd0076f754c642c1d"]
+}

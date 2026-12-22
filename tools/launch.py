@@ -1,0 +1,252 @@
+import argparse
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import shlex
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+
+import stack
+
+
+@dataclass(frozen=True)
+class Export:
+    drafts: int
+    extra: tuple[str, ...] = ()
+
+    def flags(self):
+        return ['--gpus', '0', '--max-concurrency', '4', '--image-concurrency', '1',
+                '--prefill-chunk-size', '4096', '--autotune-effort', 'default',
+                '--mtp-draft-tokens', str(self.drafts), '--speculative-token-capacity', '32',
+                '--include-no-mtp', *self.extra]
+
+
+CONTROL = Export(3)
+DRAFT = Export(7, ('--draft-head-quantization', 'nvfp4'))
+GDP = Export(7, (*DRAFT.extra, '--gdp-quantization', 'mxfp8'))
+PROFILES = {
+    'control': (CONTROL, 3), 'native': (CONTROL, 0), 'short': (CONTROL, 1),
+    'draft': (DRAFT, 3), 'deep': (DRAFT, 7),
+    'gdp': (GDP, 3), 'gdp-deep': (GDP, 7),
+}
+
+
+def configure():
+    path = stack.ROOT / '.env'
+    if not path.exists():
+        return
+    keys = {'STATE_DIR', 'CUDA_HOME', 'FLARE_PROFILE', 'PREPARE', 'HF_HUB_OFFLINE',
+            'PORT', 'PARALLEL', 'CONTEXT', 'PREFIX_CACHE_GIB', 'PREFIX_WORK_PERCENT'}
+    for n, line in enumerate(path.read_text().splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        key, sep, value = line.partition('=')
+        if not sep or key not in keys or not value:
+            raise ValueError(f'{path}:{n}: expected a supported KEY=value (see .env.example)')
+        os.environ.setdefault(key, value)
+
+
+def number(key, default, low, high):
+    raw = os.getenv(key, str(default))
+    if not raw.isascii() or not raw.isdecimal() or not low <= int(raw) <= high:
+        raise ValueError(f'{key} must be an integer in {low}..{high}')
+    return int(raw)
+
+
+def write_atomic(path, text):
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as tmp:
+        tmp.write(text)
+    os.replace(tmp.name, path)
+
+
+def core_path(state, entry):
+    path = Path(entry)
+    if not path.is_absolute():
+        raise ValueError('Expected an absolute Ignition cache entry')
+    core = (path / 'model.safetensors').resolve(strict=True)
+    if not core.is_relative_to(state / 'cores') or not core.is_file() or not core.stat().st_size:
+        raise ValueError(f'Invalid exported core: {core}')
+    return core
+
+
+def configuration(state):
+    paths = {'hub_cache': state / 'hf/hub', 'kernel_cache': state / 'kernels' / stack.BUILD_ID,
+             'core_cache': state / 'cores'}
+    settings = ''.join(f'{name} = {json.dumps(str(path), ensure_ascii=False)}\n' for name, path in paths.items())
+    fraction = number('PREFIX_WORK_PERCENT', 5, 0, 100) / 100
+    return (f'[server]\nscheduler_checkpoint_extra_work_fraction = {fraction}\n'
+            f'[memory]\nreserve = "8G"\n[paths]\n{settings}')
+
+
+def prepare(state, build, marker, flags, plan, lock):
+    python = stack.install(state, build, plan, lock)
+    env = stack.environment(state)
+    env['PYTHONPATH'] = os.pathsep.join(str(build / p) for p in ('recipes', 'engine'))
+    env['PATH'] = f"{python.parent}:{env['PATH']}"
+    mode = 'plan' if plan else 'prepare'
+    cmd = [python, '-Bs', stack.ROOT / 'tools/export.py', mode, *flags]
+    entries = []
+    with subprocess.Popen(cmd, cwd=build, env=env, text=True, stdout=subprocess.PIPE,
+                          pass_fds=(lock,)) as proc:
+        for line in proc.stdout:
+            print(line, end='', flush=True)
+            if line.startswith('Exported cache entry: '):
+                entries.append(line.removeprefix('Exported cache entry: ').rstrip('\n'))
+        if proc.wait():
+            raise RuntimeError(f'Ignition {mode} failed (exit {proc.returncode})')
+    if not plan:
+        if len(entries) != 1:
+            raise RuntimeError('Expected one Ignition cache entry; no core record changed')
+        core = core_path(state, entries[0])
+        write_atomic(marker, str(core.parent) + '\n')
+        print(f'Prepared {core}', flush=True)
+
+
+def serve_command(state, build, core, profile, port):
+    _, drafts = PROFILES[profile]
+    cache = number('PREFIX_CACHE_GIB', 0, 0, 8)
+    return [str(build / 'flare'), 'run', str(core), '--config', str(state / 'config.toml'),
+            '--publisher-keys', str(state / 'development-publisher.json'),
+            '--trust-store', str(state / 'trust.toml'), '--verify-weights', '--offline',
+            '--gpus', '0', '--host', '127.0.0.1', '--no-advertise', '--port', str(port),
+            '--served-model-name', stack.NAME, '--scheduler-policy', 'balanced',
+            '--max-concurrency', str(number('PARALLEL', 4, 1, 4)), '--memory-limit', '100G',
+            '--kv-cache-limit', str(number('CONTEXT', 1048576, 4096, 4194304)), '--kv-cache-extend', 'off',
+            '--prefix-cache-memory', f'{cache}G' if cache else '0',
+            '--mtp-draft-tokens', str(drafts)]
+
+
+def stop(state):
+    record = state / 'running.json'
+    if not record.exists():
+        print('No managed Flare server.')
+        return
+    identity = json.loads(record.read_text())
+    pid = identity['pid']
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        print('Managed Flare has already exited.')
+        return
+    try:
+        proc = Path('/proc') / str(pid)
+        if ((proc / 'exe').readlink() != Path(identity['binary'])
+                or not (proc / 'fd' / str(identity['lock'])).samefile(state / 'server.lock')):
+            raise RuntimeError('Cannot verify Flare process ownership; refusing to signal it')
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+        if not select.select([fd], [], [], 30)[0]:
+            raise RuntimeError('Flare has not exited after 30 seconds')
+        print('Flare stopped.')
+    finally:
+        os.close(fd)
+
+
+def main():
+    os.umask(0o077)
+    configure()
+    parser = argparse.ArgumentParser(
+        description='Prepare or serve NemoChonk Nano Heretic on one DGX Spark (GPU 0).',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='''First run: scripts/prepare.sh --plan checks the GB10 and checkpoint metadata.
+For export, use an idle Spark with CUDA 13.x including CUPTI, Rust 1.88+,
+Git, CMake, Ninja, pkg-config, protoc, build-essential, Python 3.12 headers,
+libssl-dev and liburing-dev. Allow space for 63 GB of weights plus the
+compiled core, build dependencies, staging and caches.
+
+./start.sh builds the exporter and Flare, signs a local core and runs Flare
+on 127.0.0.1:8888. Review the publisher and model license in your terminal.
+Run ./stop.sh from a second shell to stop the server. Keep the state directory
+private: it contains your development signing key.
+
+Profiles sharing one core (numbers are maximum MTP draft tokens):
+  native 0, short 1, control 3    original target and draft head
+  draft 3, deep 7                 NVFP4 draft head only
+  gdp 3, gdp-deep 7               also quantize target GDP to MXFP8 (lossy)
+
+Use .env.example for overrides. Set PREPARE=0 to require an existing core.
+Compare: python3.12 tools/bench.py --case retrieval --label control''')
+    parser.add_argument('action', choices=('start', 'stop', 'prepare'))
+    parser.add_argument('--profile', default=os.getenv('FLARE_PROFILE', 'control'), choices=PROFILES)
+    parser.add_argument('--dry-run', action='store_true', help='preview only, no writes or downloads')
+    parser.add_argument('--plan', action='store_true', help='run Ignition planning and metadata checks without weights')
+    args = parser.parse_args()
+    home = Path(os.getenv('XDG_STATE_HOME') or Path.home() / '.local/state')
+    state = Path(os.getenv('STATE_DIR', home / 'nemochonk-nano-hyperflare'))
+    if not state.is_absolute() or state.is_symlink() or '\n' in str(state) or ':' in str(state):
+        raise ValueError('STATE_DIR must be an absolute non-symlink path without newlines or colons')
+    state = state.resolve()
+    if state.exists():
+        info = state.stat()
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700 or not state.is_dir():
+            raise ValueError('STATE_DIR must be a private directory you own (chmod 700)')
+    if args.action == 'stop':
+        if args.plan or args.dry_run:
+            parser.error('stop takes no planning options')
+        return stop(state)
+    if args.profile not in PROFILES:
+        parser.error('unknown FLARE_PROFILE')
+    if os.getenv('HF_HUB_OFFLINE', '0') not in ('0', '1'):
+        raise ValueError('HF_HUB_OFFLINE must be 0 or 1')
+    auto = number('PREPARE', 1, 0, 1)
+    build = state / 'build' / stack.BUILD_ID
+    export, _ = PROFILES[args.profile]
+    config = configuration(state)
+    flags = ['export', 'nemochonk-heretic', '--config', str(state / 'config.toml'), *export.flags()]
+    digest = hashlib.sha256(json.dumps([stack.BUILD_ID, stack.MODEL, flags], sort_keys=True).encode())
+    digest.update((stack.ROOT / 'tools/export.py').read_bytes())
+    marker = state / f'core-{digest.hexdigest()[:24]}'
+    port = number('PORT', 8888, 1, 65535)
+    start = args.action == 'start' and not args.plan
+    if args.dry_run:
+        print(f"{stack.MODEL['repository']}@{stack.MODEL['revision']} | {args.profile} | {marker}")
+        print(shlex.join(['ignition', *flags]))
+        if start:
+            print(shlex.join(serve_command(state, build, '<signed core>', args.profile, port)))
+        return
+    if start and not auto and not marker.is_file():
+        raise RuntimeError('No matching prepared core. Run scripts/prepare.sh for this profile first.')
+    state.mkdir(mode=0o700, exist_ok=True, parents=True)
+    lockfile = state / 'server.lock'
+    if not lockfile.exists() and any(state.iterdir()):
+        raise ValueError('Use a dedicated empty STATE_DIR for the first run')
+    with lockfile.open('a') as handle:
+        lock = handle.fileno()
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError('This state directory is already preparing or serving a core') from exc
+        (state / 'running.json').unlink(missing_ok=True)
+        if start:
+            serve_command(state, build, '', args.profile, port)
+            with socket.socket() as probe:
+                probe.bind(('127.0.0.1', port))
+        write_atomic(state / 'config.toml', config)
+        if args.plan or not marker.is_file():
+            prepare(state, build, marker, flags, args.plan, lock)
+        if args.plan:
+            return
+        core = core_path(state, marker.read_text().rstrip('\n'))
+        if not start:
+            print(f'Core ready: {core}')
+            return
+        command = serve_command(state, build, core, args.profile, port)
+        print(f'Launching {args.profile} on http://127.0.0.1:{port}/v1. Review any trust prompt in Flare.', flush=True)
+        os.set_inheritable(lock, True)
+        write_atomic(state / 'running.json', json.dumps({'pid': os.getpid(), 'binary': command[0], 'lock': lock}))
+        os.execve(command[0], command, stack.environment(state))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+        sys.exit(f'Error: {exc}')

@@ -1,0 +1,11 @@
+.env
+.work/
+.audit/
+__pycache__/
+*.py[cod]
+.venv/
+*.safetensors
+development-signing-key.pem
+development-publisher.json
+trust.toml
+receipts/
