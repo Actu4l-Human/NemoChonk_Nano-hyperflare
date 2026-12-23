@@ -106,6 +106,14 @@ class Workflow(unittest.TestCase):
         ov2_marker, _ = marker_and_export(('--mtp-overlay', str(overlay), '--mtp-local-window', '2048'))
         self.assertNotEqual(ov1_marker, ov2_marker)
 
+        fused_marker, fused_cmd = marker_and_export(extra_env={'FUSED_FP8_PREFILL': '1'})
+        self.assertNotEqual(fused_marker, base_marker)
+        self.assertEqual(fused_cmd, base_cmd)
+        off_marker, _ = marker_and_export(extra_env={'FUSED_FP8_PREFILL': '0'})
+        self.assertEqual(off_marker, base_marker)
+        bad_fused = self.cli('./start.sh', '--dry-run', FUSED_FP8_PREFILL='2')
+        self.assertNotEqual(bad_fused.returncode, 0)
+
         bad_native = self.cli('./start.sh', '--dry-run', '--profile', 'native', '--mtp-overlay', str(overlay))
         self.assertNotEqual(bad_native.returncode, 0)
         bad_img = self.cli('./start.sh', '--dry-run', '--image-concurrency', '5')

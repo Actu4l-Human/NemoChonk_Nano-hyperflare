@@ -99,6 +99,7 @@ Select a profile via `--profile <name>` on `./start.sh` / `./scripts/prepare.sh`
 | `MTP_OVERLAY` | *(unset)* | Optional path to a validated Mistral 5 LocalSpark `--mtp-overlay` `.safetensors` |
 | `MTP_LOCAL_WINDOW` | `0` | `0` (disabled) or `16..65536` sliding BF16 MTP ring-buffer window (`--mtp-local-window`) |
 | `STEERING_SIDECAR` | *(unset)* | Optional path to a validated Flare Schema-v2 `--steering-sidecar` `.safetensors` (scaled per request via `core_parameters.steering_scale` in `0..1`) |
+| `FUSED_FP8_PREFILL` | `0` | `0` or `1`. Experimental: `1` exports a separate core whose SM121 DSA indexer uses FlashInfer's fused FP8 kernel for prefill. On GB10 it raised prompt throughput by 29% at 512K tokens and cut a 1M-token prefill from 377 s to 246 s, but short benchmark prompts scored 461/484 against 476/484 for the default core with the same seeds. Leave it off unless you ingest very long documents and accept that trade-off |
 | `PREPARE` | `1` | `1` auto-prepares missing core/runtime; `0` requires an existing prepared core |
 | `HF_HUB_OFFLINE` | `0` | `0` or `1`; `1` forbids setup and Hugging Face downloads |
 | `STATE_DIR` | `$XDG_STATE_HOME/nemochonk-nano-hyperflare` or `~/.local/state/nemochonk-nano-hyperflare` | Absolute non-symlink directory owned by current user with mode `0700` (must be dedicated/empty on first run; holds local development signing key, trust store, build cache, and exported cores) |

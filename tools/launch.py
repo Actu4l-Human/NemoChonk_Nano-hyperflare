@@ -75,7 +75,7 @@ def configure():
     keys = {'STATE_DIR', 'CUDA_HOME', 'FLARE_PROFILE', 'PREPARE', 'HF_HUB_OFFLINE',
             'PORT', 'PARALLEL', 'CONTEXT', 'PREFIX_CACHE_GIB', 'PREFIX_WORK_PERCENT',
             'SCHEDULER_POLICY', 'THINKING_BUDGET', 'IMAGE_CONCURRENCY', 'AUTOTUNE_EFFORT',
-            'STEERING_SIDECAR', 'MTP_OVERLAY', 'MTP_LOCAL_WINDOW'}
+            'STEERING_SIDECAR', 'MTP_OVERLAY', 'MTP_LOCAL_WINDOW', 'FUSED_FP8_PREFILL'}
     for n, line in enumerate(path.read_text().splitlines(), 1):
         line = line.strip()
         if not line or line.startswith('#'):
@@ -146,6 +146,11 @@ def resolve_mtp_local_window(cli_value=None):
     return window
 
 
+def resolve_fused_fp8_prefill():
+    # FlashInfer reads B12X_FUSED_FP8_PREFILL while planning the DSA indexer route on SM121.
+    return number('FUSED_FP8_PREFILL', 0, 0, 1) == 1
+
+
 def resolve_user_path(raw, label):
     if not raw.strip():
         raise ValueError(f'{label} must not be empty')
@@ -180,10 +185,12 @@ def recipe_root(build, *, greedy, gb10):
         yield root
 
 
-def prepare(state, build, marker, flags, plan, lock, *, greedy, gb10):
+def prepare(state, build, marker, flags, plan, lock, *, greedy, gb10, fused_prefill):
     python = stack.install(state, build, plan, lock)
     env = stack.environment(state)
     env['PATH'] = f"{python.parent}:{env['PATH']}"
+    if fused_prefill:
+        env['B12X_FUSED_FP8_PREFILL'] = '1'
     mode = 'plan' if plan else 'prepare'
     cmd = [python, '-Bs', stack.ROOT / 'tools/export.py', mode, *flags]
     entries = []
@@ -352,6 +359,9 @@ Compare: python3.12 tools/bench.py --case retrieval --label gdp-fast''')
     image_conc = resolve_image_concurrency(args.image_concurrency)
     autotune = resolve_autotune_effort(args.autotune_effort)
     local_window = resolve_mtp_local_window(args.mtp_local_window)
+    fused_prefill = resolve_fused_fp8_prefill()
+    if fused_prefill:
+        print('Fused FP8 DSA prefill indexer enabled for long-context prefill (separate core).', flush=True)
     sidecar_raw = args.steering_sidecar if args.steering_sidecar is not None else os.getenv('STEERING_SIDECAR')
     overlay_raw = args.mtp_overlay if args.mtp_overlay is not None else os.getenv('MTP_OVERLAY')
     selected = PROFILES[args.profile]
@@ -375,6 +385,8 @@ Compare: python3.12 tools/bench.py --case retrieval --label gdp-fast''')
         verified_inputs.append((validate_overlay, overlay_path, overlay_info['sha256']))
     if local_window:
         extra_flags.extend(['--mtp-local-window', str(local_window)])
+    if fused_prefill:
+        content_digests.append(b'B12X_FUSED_FP8_PREFILL=1')
 
     config = configuration(state, thinking_budget=args.thinking_budget)
     flags = ['export', 'nemochonk-heretic', '--config', str(state / 'config.toml'),
@@ -420,7 +432,8 @@ Compare: python3.12 tools/bench.py --case retrieval --label gdp-fast''')
             for validator, ext_path, exp_sha in verified_inputs:
                 if validator(ext_path)['sha256'] != exp_sha:
                     raise ValueError(f'Input artifact changed concurrently before export: {ext_path}')
-            prepare(state, build, marker, flags, args.plan, lock, greedy=args.greedy, gb10=export.gb10)
+            prepare(state, build, marker, flags, args.plan, lock, greedy=args.greedy, gb10=export.gb10,
+                    fused_prefill=fused_prefill)
         if args.plan:
             return
         core = core_path(state, marker.read_text().rstrip('\n'))
