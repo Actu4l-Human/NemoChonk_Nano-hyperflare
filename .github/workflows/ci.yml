@@ -23,7 +23,7 @@ jobs:
           cache-dependency-path: requirements/eval.txt
 
       - name: Install evaluation test dependencies
-        run: python3.12 -m pip install --only-binary=:all: -r requirements/eval.txt
+        run: "python3.12 -m pip install --only-binary=:all: -r requirements/eval.txt"
 
       - name: Byte-compile tools and tests
         run: python3.12 -EBs -m py_compile tools/*.py tests/*.py
