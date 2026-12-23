@@ -92,14 +92,13 @@ Select a profile via `--profile <name>` on `./start.sh` / `./scripts/prepare.sh`
 | `IMAGE_CONCURRENCY` | `2` | `1..4` active Pixtral vision slots (`--image-concurrency`). Changing this setting requires a separate export. |
 | `AUTOTUNE_EFFORT` | `default` | `off`, `default`, or `audit` (`--autotune-effort`) |
 | `CONTEXT` | `1048576` | `4096..4194304` shared KV cache tokens (`--kv-cache-limit`); per-request model max is `1,048,576` (256K recommended ceiling for unassisted exact needle retrieval) |
-| `PREFIX_CACHE_GIB` | `0` | `0..8` GiB optional host prefix spillover cache (`--prefix-cache-memory`; `0` uses in-pool GPU continuation snapshot slots) |
+| `PREFIX_CACHE_GIB` | `8` | `0..8` GiB host copy of prefix checkpoints evicted from GPU continuation slots (`--prefix-cache-memory`; `0` disables). With 8 unrelated 8K requests between turns, `8` kept 99.8% of later-turn prompt tokens reusable after the client dropped earlier reasoning, against 66.5% with `0` (`tools/bench_multiturn.py`, 2 runs each). |
 | `PREFIX_WORK_PERCENT` | `25` | `0..100` (`scheduler_checkpoint_extra_work_fraction = N / 100`; `25` snapshots shared system prompts across 4096-token prefill chunks) |
 | `SCHEDULER_POLICY` | `balanced` | `balanced`, `interactive`, or `throughput` |
 | `THINKING_BUDGET` | `0` | `0..32768` (`0` disables; `>0` sets `thinking_token_budget` in `config.toml`, e.g. `3584` under `4096` `max_tokens`) |
 | `MTP_OVERLAY` | *(unset)* | Optional path to a validated Mistral 5 LocalSpark `--mtp-overlay` `.safetensors` |
 | `MTP_LOCAL_WINDOW` | `0` | `0` (disabled) or `16..65536` sliding BF16 MTP ring-buffer window (`--mtp-local-window`) |
 | `STEERING_SIDECAR` | *(unset)* | Optional path to a validated Flare Schema-v2 `--steering-sidecar` `.safetensors` (scaled per request via `core_parameters.steering_scale` in `0..1`) |
-| `FUSED_FP8_PREFILL` | `0` | `0` or `1`. Experimental: `1` exports a separate core whose SM121 DSA indexer uses FlashInfer's fused FP8 kernel for prefill. On GB10 it raised prompt throughput by 29% at 512K tokens (5 paired runs) and cut one 1M-token request from 377 s to 246 s (a single run per core). With the same seeds, four short benchmark prompts scored 461/484 against 476/484 on the default core, mostly from one code prompt. That gap is not yet confirmed, so leave the setting off unless you ingest very long documents and check your own workload |
 | `PREPARE` | `1` | `1` auto-prepares missing core/runtime; `0` requires an existing prepared core |
 | `HF_HUB_OFFLINE` | `0` | `0` or `1`; `1` forbids setup and Hugging Face downloads |
 | `STATE_DIR` | `$XDG_STATE_HOME/nemochonk-nano-hyperflare` or `~/.local/state/nemochonk-nano-hyperflare` | Absolute non-symlink directory owned by current user with mode `0700` (must be dedicated/empty on first run; holds local development signing key, trust store, build cache, and exported cores) |
@@ -125,6 +124,9 @@ python3.12 tools/bench_load.py --clients 4 --label gdp-fast --receipt .work/load
 
 # Shared-system-prompt prefix checkpointing benchmark (1 cold seed + distinct warm queries at c=1, 2, or 4)
 python3.12 tools/bench_prefix.py --concurrency 4 --warm-queries 16 --label gdp-fast --receipt .work/prefix-c4.json
+
+# Multi-turn reuse when the client drops earlier reasoning, with 8 unrelated 8K requests between turns
+python3.12 tools/bench_multiturn.py --conversations 6 --turns 3 --cold 8 --receipt .work/multiturn.json
 ```
 
 ### Quality, Vision, MMLU-Pro, and Long-Context Qualification
@@ -167,6 +169,10 @@ python3.12 tools/qualify.py context --sizes 524288 --positions 50 --retrieve-hyb
 ## Systemd User Service (`contrib/`)
 
 After preparing a core and completing one interactive `./start.sh` launch so `$STATE_DIR/trust.toml` records your local publisher key, you can run the loopback server under `systemd --user` via [`contrib/nemochonk-hyperflare.service`](contrib/nemochonk-hyperflare.service) (`PREPARE=0`, `HF_HUB_OFFLINE=1`, `UMask=0077`, `NoNewPrivileges=yes`).
+
+After you pull a change to `requirements/`, run `./scripts/prepare.sh` once before you restart the service. New pins build a new exporter and core, and `PREPARE=0` refuses to start without them.
+
+`FUSED_FP8_PREFILL` is gone: on FlashInfer `040a51d9`, export autotuning selects the fused FP8 prefill indexer by itself. Delete that line from an older `.env`, because the parser rejects unknown keys.
 
 ## Running Unit Tests
 

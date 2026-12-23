@@ -106,14 +106,6 @@ class Workflow(unittest.TestCase):
         ov2_marker, _ = marker_and_export(('--mtp-overlay', str(overlay), '--mtp-local-window', '2048'))
         self.assertNotEqual(ov1_marker, ov2_marker)
 
-        fused_marker, fused_cmd = marker_and_export(extra_env={'FUSED_FP8_PREFILL': '1'})
-        self.assertNotEqual(fused_marker, base_marker)
-        self.assertEqual(fused_cmd, base_cmd)
-        off_marker, _ = marker_and_export(extra_env={'FUSED_FP8_PREFILL': '0'})
-        self.assertEqual(off_marker, base_marker)
-        bad_fused = self.cli('./start.sh', '--dry-run', FUSED_FP8_PREFILL='2')
-        self.assertNotEqual(bad_fused.returncode, 0)
-
         bad_native = self.cli('./start.sh', '--dry-run', '--profile', 'native', '--mtp-overlay', str(overlay))
         self.assertNotEqual(bad_native.returncode, 0)
         bad_img = self.cli('./start.sh', '--dry-run', '--image-concurrency', '5')
@@ -131,6 +123,18 @@ class Workflow(unittest.TestCase):
         for expected in ('Environment=PREPARE=0', 'Environment=HF_HUB_OFFLINE=1',
                          'NoNewPrivileges=yes', 'UMask=0077', 'start.sh', 'stop.sh'):
             self.assertIn(expected, unit)
+
+    def test_serving_keeps_an_8_gib_host_prefix_cache_unless_disabled(self):
+        def serve_args(**env):
+            run = self.cli('./start.sh', '--dry-run', **env)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return run.stdout.splitlines()[-1].split()
+
+        default = serve_args()
+        self.assertEqual(default[default.index('--prefix-cache-memory') + 1], '8G')
+        disabled = serve_args(PREFIX_CACHE_GIB='0')
+        self.assertEqual(disabled[disabled.index('--prefix-cache-memory') + 1], '0')
+        self.assertNotEqual(self.cli('./start.sh', '--dry-run', PREFIX_CACHE_GIB='9').returncode, 0)
 
     def test_aware_runtime_reuses_gdp_core_without_forcing_a_fixed_width(self):
         def preview(profile):

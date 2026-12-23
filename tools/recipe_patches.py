@@ -90,13 +90,13 @@ GB10_PATCHES: tuple[tuple[str, str, str], ...] = (
         'recipes/mistral5/decoder.py',
         '        if eff_logit_rows is None:\n'
         '            local_logits = self.local_logits\n'
-        '            logits = self.logits\n'
+        '            logits = local_logits if not gather_logits else self.logits\n'
         '        else:\n'
         '            local_logits = None if self.local_logits is None else self.local_logits[:eff_logit_rows]',
         '        if eff_logit_rows is None:\n'
         '            local_logits = self.local_logits\n'
         '            local_logits_rounded = self.local_logits_rounded\n'
-        '            logits = self.logits\n'
+        '            logits = local_logits if not gather_logits else self.logits\n'
         '        else:\n'
         '            local_logits = None if self.local_logits is None else self.local_logits[:eff_logit_rows]\n'
         '            local_logits_rounded = (\n'
@@ -123,7 +123,7 @@ GB10_PATCHES: tuple[tuple[str, str, str], ...] = (
         '    collective_sms: int,\n'
         ') -> int:\n'
         '    """Return SMs reserved from overlapped routed MoE for collectives and concurrent mixers."""\n'
-        '    if stream_overlap and mode != "prefill" and device.type == "cuda":\n'
+        '    if stream_overlap and mode not in ("prefill", "mixed") and device.type == "cuda":\n'
         '        sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)\n'
         '        return max(collective_sms, max(4, sm_count // 4))\n'
         '    return collective_sms',
@@ -136,7 +136,7 @@ GB10_PATCHES: tuple[tuple[str, str, str], ...] = (
         '    sm121_full_moe: bool = False,\n'
         ') -> int:\n'
         '    """Return SMs reserved from overlapped routed MoE for collectives and concurrent mixers."""\n'
-        '    if stream_overlap and mode != "prefill" and device.type == "cuda":\n'
+        '    if stream_overlap and mode not in ("prefill", "mixed") and device.type == "cuda":\n'
         '        if sm121_full_moe and torch.cuda.get_device_capability(device) == (12, 1):\n'
         '            return collective_sms\n'
         '        sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)\n'
@@ -316,6 +316,7 @@ GB10_PATCHES: tuple[tuple[str, str, str], ...] = (
         '        host_allocator: HostWeightAllocator | None = None,\n'
         '        mtp_overlay: str | Path | None = None,\n'
         '        load_mtp_indexer: bool = True,\n'
+        '        core_storage=None,\n'
         '        progress=None,\n'
         '    ) -> Mistral5Weights:',
         '        draft_head_quantization: str | None = None,\n'
@@ -328,6 +329,7 @@ GB10_PATCHES: tuple[tuple[str, str, str], ...] = (
         '        host_allocator: HostWeightAllocator | None = None,\n'
         '        mtp_overlay: str | Path | None = None,\n'
         '        load_mtp_indexer: bool = True,\n'
+        '        core_storage=None,\n'
         '        progress=None,\n'
         '    ) -> Mistral5Weights:',
     ),
@@ -349,37 +351,47 @@ GB10_PATCHES: tuple[tuple[str, str, str], ...] = (
     ),
     (
         'recipes/mistral5/weights.py',
-        '            readout_logit, norm = loader.load_readout()\n'
-        '            lm_head = loader.load_lm_head()',
-        '            readout_logit, norm = loader.load_readout()\n'
+        '            with transient_storage_context(core_storage):\n'
+        '                embedding = loader.load_embeddings()\n'
+        '                readout_logit, norm = loader.load_readout()\n'
+        '                lm_head = loader.load_lm_head()',
+        # A temporary BF16 head must outlive the strict transient scopes until both heads are quantized.
+        '            with transient_storage_context(core_storage):\n'
+        '                embedding = loader.load_embeddings()\n'
+        '                readout_logit, norm = loader.load_readout()\n'
         '            raw_lm_head = loader.load_lm_head(temporary=lm_head_quantization is not None)',
     ),
     (
         'recipes/mistral5/weights.py',
-        '            if mtp is not None and draft_head_quantization is not None:\n'
-        '                mtp = replace(\n'
-        '                    mtp,\n'
-        '                    draft_head=_quantize_draft_head(\n'
-        '                        lm_head,\n'
-        '                        draft_head_quantization,\n'
-        '                        norm_weight=mtp.norm,\n'
-        '                    ),\n'
-        '                )',
-        '            if mtp is not None and draft_head_quantization is not None:\n'
-        '                draft_src = raw_lm_head if draft_vocab_size is None else raw_lm_head[:draft_vocab_size]\n'
-        '                mtp = replace(\n'
-        '                    mtp,\n'
-        '                    draft_head=_quantize_draft_head(\n'
-        '                        draft_src,\n'
-        '                        draft_head_quantization,\n'
-        '                        norm_weight=mtp.norm,\n'
-        '                    ),\n'
+        '                    if draft_head_quantization is not None:\n'
+        '                        mtp = replace(\n'
+        '                            mtp,\n'
+        '                            draft_head=_quantize_draft_head(\n'
+        '                                lm_head,\n'
+        '                                draft_head_quantization,\n'
+        '                                norm_weight=mtp.norm,\n'
+        '                            ),\n'
+        '                        )\n'
+        '            else:\n'
+        '                mtp = None',
+        '                    if draft_head_quantization is not None:\n'
+        '                        draft_src = raw_lm_head if draft_vocab_size is None else raw_lm_head[:draft_vocab_size]\n'
+        '                        mtp = replace(\n'
+        '                            mtp,\n'
+        '                            draft_head=_quantize_draft_head(\n'
+        '                                draft_src,\n'
+        '                                draft_head_quantization,\n'
+        '                                norm_weight=mtp.norm,\n'
+        '                            ),\n'
+        '                        )\n'
+        '            else:\n'
+        '                mtp = None\n'
+        '            with transient_storage_context(core_storage):\n'
+        '                lm_head = (\n'
+        '                    raw_lm_head\n'
+        '                    if lm_head_quantization is None\n'
+        '                    else _quantize_draft_head(raw_lm_head, lm_head_quantization, norm_weight=norm)\n'
         '                )\n'
-        '            lm_head = (\n'
-        '                raw_lm_head\n'
-        '                if lm_head_quantization is None\n'
-        '                else _quantize_draft_head(raw_lm_head, lm_head_quantization, norm_weight=norm)\n'
-        '            )\n'
         '            del raw_lm_head',
     ),
     (
