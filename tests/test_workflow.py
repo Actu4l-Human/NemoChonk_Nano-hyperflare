@@ -41,8 +41,28 @@ class Workflow(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('--mtp-draft-tokens 0', result.stdout.splitlines()[-1])
         self.assertIn('--host 127.0.0.1', result.stdout)
-        self.assertNotEqual(self.cli('./start.sh', '--dry-run', PARALLEL='5').returncode, 0)
+        self.assertNotEqual(self.cli('./start.sh', '--dry-run', PARALLEL='17').returncode, 0)
         self.assertFalse(self.state.exists())
+
+    def test_parallel_above_four_exports_a_wider_core(self):
+        def preview(parallel=None):
+            run = self.cli('./start.sh', '--dry-run', **({} if parallel is None else {'PARALLEL': parallel}))
+            self.assertEqual(run.returncode, 0, run.stderr)
+            lines = run.stdout.splitlines()
+            return lines[0].split(' | ')[-1], lines[1], lines[-1]
+
+        base_marker, base_export, _ = preview('4')
+        low_marker, _, low_serve = preview('2')
+        wide_marker, wide_export, wide_serve = preview('8')
+        default_marker, default_export, _ = preview()
+        self.assertEqual(low_marker, base_marker)
+        self.assertIn('--max-concurrency 16 ', default_export)
+        self.assertNotEqual(default_marker, wide_marker)
+        self.assertIn('--max-concurrency 2 ', low_serve)
+        self.assertNotEqual(wide_marker, base_marker)
+        self.assertIn('--max-concurrency 4 ', base_export)
+        self.assertIn('--max-concurrency 8 ', wide_export)
+        self.assertIn('--max-concurrency 8 ', wide_serve)
 
     def test_greedy_export_never_reuses_a_sampled_core(self):
         def marker(profile, *args):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure a warmed local Flare server with one, two or four closed-loop clients."""
+"""Measure a warmed local Flare server with closed-loop clients."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -47,7 +47,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog='Each client sends four requests. Aggregate tok/s '
         'includes prefill time, reasoning tokens and incorrect responses. Change --round for a new seed set.')
     parser.add_argument('--port', type=int, default=8888)
-    parser.add_argument('--clients', type=int, required=True, choices=(1, 2, 4))
+    parser.add_argument('--clients', type=int, required=True, choices=(1, 2, 4, 8, 16))
     parser.add_argument('--round', type=int, default=0)
     parser.add_argument('--effort', choices=('none', 'low', 'high', 'max'), default='low')
     parser.add_argument('--label', default='', help='Profile label to save verbatim')

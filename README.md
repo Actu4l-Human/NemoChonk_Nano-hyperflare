@@ -88,7 +88,7 @@ Select a profile via `--profile <name>` on `./start.sh` / `./scripts/prepare.sh`
 |---|---|---|
 | `FLARE_PROFILE` | `gdp-fast` | Any profile in the table above (`draft` keeps original unquantized target weights; `control` is stock reference) |
 | `PORT` | `8888` | `1..65535` (binds strictly to `127.0.0.1` with `--no-advertise`) |
-| `PARALLEL` | `4` | `1..4` (`--max-concurrency`) |
+| `PARALLEL` | `16` | `1..16` concurrent requests (`--max-concurrency`). `1..4` share a 4-slot core; higher values export a core with that many slots. On GB10, 16 slots raised total output at 16 clients from 98.5 to 156.5 tok/s with no measurable change at 1 to 4 clients (5 rounds, `tools/bench_load.py`). Each request then decodes at about 12 tok/s. |
 | `IMAGE_CONCURRENCY` | `2` | `1..4` active Pixtral vision slots (`--image-concurrency`). Changing this setting requires a separate export. |
 | `AUTOTUNE_EFFORT` | `default` | `off`, `default`, or `audit` (`--autotune-effort`) |
 | `CONTEXT` | `1048576` | `4096..4194304` shared KV cache tokens (`--kv-cache-limit`); per-request model max is `1,048,576` (256K recommended ceiling for unassisted exact needle retrieval) |
@@ -119,7 +119,7 @@ python3.12 tools/bench.py --case retrieval --label gdp-fast --receipt .work/benc
 # Warm prefix-cache benchmark (reuses one cache_salt across warmup + measured runs)
 python3.12 tools/bench.py --case json --repeat-prefix --warmup 1 --runs 5 --receipt .work/bench-cached.json
 
-# Closed-loop concurrent client load (1, 2, or 4 clients x 4 cases each; rejects prompt cache hits)
+# Closed-loop concurrent client load (1, 2, 4, 8 or 16 clients x 4 cases each; rejects prompt cache hits)
 python3.12 tools/bench_load.py --clients 4 --label gdp-fast --receipt .work/load-c4.json
 
 # Shared-system-prompt prefix checkpointing benchmark (1 cold seed + distinct warm queries at c=1, 2, or 4)
@@ -127,7 +127,25 @@ python3.12 tools/bench_prefix.py --concurrency 4 --warm-queries 16 --label gdp-f
 
 # Multi-turn reuse when the client drops earlier reasoning, with 8 unrelated 8K requests between turns
 python3.12 tools/bench_multiturn.py --conversations 6 --turns 3 --cold 8 --receipt .work/multiturn.json
+
+# The bench_load tasks against any OpenAI-compatible server, scored from streaming and usage only
+python3.12 tools/bench_openai.py --url http://127.0.0.1:8888 --model NemoChonk-Nano-95B-A7B-Heretic \
+	--clients 1 4 16 --round 0 --label gdp-fast --receipt .work/openai-gdp-fast.json
 ```
+
+### Comparison with Alzeo on the same weights
+
+[Alzeo v1.70.0](https://github.com/hasso5703/alzeo/releases/tag/v1.70.0) runs Mistral's vLLM fork with closed GB10 kernels and reports 60.7 tok/s on the original Preview weights. We built its pinned package (`nano-gb10@sha256:0dda15b2`) from its Dockerfile, loaded the Heretic checkpoint in it with Alzeo's serving flags, and ran `tools/bench_openai.py` on both engines. Each cell is the median of 5 rotated rounds with the same prompts, seeds and sampling. Total output divides completion tokens by wall time, so it includes the time to first token.
+
+| Clients | Total tok/s: `gdp-fast` | `draft` | Alzeo | Decode tok/s per request: `gdp-fast` | `draft` | Alzeo |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 47.7 | 37.8 | 47.6 | 62.3 | 46.7 | 68.4 |
+| 4 | 94.3 | 79.3 | 86.9 | 31.5 | 27.5 | 36.3 |
+| 16 | 153.4 | 134.3 | 138.2 | 13.4 | 11.8 | 15.2 |
+
+`gdp-fast` matches or beats Alzeo on total output at every load, because its first token arrives sooner (183 against 261 ms at 1 client, 741 against 1,347 ms at 16). Alzeo decodes each request 10 to 16% faster. With original target weights, Alzeo decodes 46% faster than `draft` at 1 client while both accept the same number of tokens per verify step (2.38 against 2.35), so the gap is the cost of each step.
+
+On the same engine-neutral text and vision checks with one seed, `gdp-fast` (16 slots) scored 33/35 and 15/16, and Alzeo scored 34/35 and 15/16. Both engines answered "White" to one solid-color image.
 
 ### Quality, Vision, MMLU-Pro, and Long-Context Qualification
 
@@ -205,7 +223,8 @@ python3.12 -m unittest discover -s tests -v
 │   ├── export.py                # Checkpoint SHA-256 & tensor-index verification + Ignition export/plan
 │   ├── recipe_patches.py        # Immutable temp-dir overlays for --greedy and GB10 SM121 profiles
 │   ├── bench.py                 # Serial chat benchmark and native timing/usage/draft validation
-│   ├── bench_load.py            # 1/2/4-client closed-loop throughput benchmark
+│   ├── bench_load.py            # 1/2/4/8/16-client closed-loop throughput benchmark
+│   ├── bench_openai.py          # The same load against any OpenAI-compatible server (streaming + usage)
 │   ├── bench_prefix.py          # Serial and concurrent shared-system-prompt prefix reuse benchmark
 │   ├── reasoning_policy.py      # Proportional thinking_token_budget + length-retry helper & 127.0.0.1 proxy
 │   ├── steering.py              # Flare Schema-v2 steering sidecar builder, validator, and GPU extractor

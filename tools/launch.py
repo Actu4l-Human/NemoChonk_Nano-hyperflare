@@ -31,8 +31,8 @@ class Export:
     extra: tuple[str, ...] = ()
     gb10: bool = False
 
-    def flags(self, *, image_concurrency, autotune_effort):
-        return ['--gpus', '0', '--max-concurrency', '4', '--image-concurrency', str(image_concurrency),
+    def flags(self, *, slots, image_concurrency, autotune_effort):
+        return ['--gpus', '0', '--max-concurrency', str(slots), '--image-concurrency', str(image_concurrency),
                 '--prefill-chunk-size', '4096', '--autotune-effort', autotune_effort,
                 '--mtp-draft-tokens', str(self.drafts), '--speculative-token-capacity', '32',
                 '--include-no-mtp', *self.extra]
@@ -59,6 +59,11 @@ PROFILES = {
     'gdp-fast': Profile(GDP_FAST, 3),
 }
 DEFAULT_PROFILE = 'gdp-fast'
+MAX_PARALLEL = 16
+# 16 slots: no measurable change at 1-4 clients and +59% total output at 16 clients on GB10.
+DEFAULT_PARALLEL = 16
+# PARALLEL 1..4 serves the 4-slot core; higher values export a core with that many request slots.
+MIN_EXPORT_SLOTS = 4
 DEFAULT_IMAGE_CONCURRENCY = 2
 DEFAULT_PREFIX_WORK_PERCENT = 25
 # Host spillover keeps conversation checkpoints that cold traffic evicts from GPU continuation slots.
@@ -124,6 +129,10 @@ def resolve_thinking_budget(cli_value=None):
             raise ValueError('--thinking-budget must be an integer in 0..32768')
         return cli_value
     return number('THINKING_BUDGET', 0, 0, 32768)
+
+
+def resolve_parallel():
+    return number('PARALLEL', DEFAULT_PARALLEL, 1, MAX_PARALLEL)
 
 
 def resolve_image_concurrency(cli_value=None):
@@ -239,7 +248,7 @@ def serve_command(state, build, core, profile, port):
             '--trust-store', str(state / 'trust.toml'), '--verify-weights', '--offline',
             '--gpus', '0', '--host', '127.0.0.1', '--no-advertise', '--port', str(port),
             '--served-model-name', stack.NAME, '--scheduler-policy', scheduler_policy(),
-            '--max-concurrency', str(number('PARALLEL', 4, 1, 4)), '--memory-limit', '100G',
+            '--max-concurrency', str(resolve_parallel()), '--memory-limit', '100G',
             '--kv-cache-limit', str(number('CONTEXT', 1048576, 4096, 4194304)), '--kv-cache-extend', 'off',
             '--prefix-cache-memory', f'{cache}G' if cache else '0',
             '--mtp-draft-tokens', str(selected.drafts),
@@ -351,6 +360,7 @@ Compare: python3.12 tools/bench.py --case retrieval --label gdp-fast''')
     thinking = resolve_thinking_budget(args.thinking_budget)
     if thinking:
         print(f'Server thinking_token_budget = {thinking} tokens.', flush=True)
+    slots = max(MIN_EXPORT_SLOTS, resolve_parallel())
     image_conc = resolve_image_concurrency(args.image_concurrency)
     autotune = resolve_autotune_effort(args.autotune_effort)
     local_window = resolve_mtp_local_window(args.mtp_local_window)
@@ -380,7 +390,7 @@ Compare: python3.12 tools/bench.py --case retrieval --label gdp-fast''')
 
     config = configuration(state, thinking_budget=args.thinking_budget)
     flags = ['export', 'nemochonk-heretic', '--config', str(state / 'config.toml'),
-             *export.flags(image_concurrency=image_conc, autotune_effort=autotune), *extra_flags]
+             *export.flags(slots=slots, image_concurrency=image_conc, autotune_effort=autotune), *extra_flags]
     digest = hashlib.sha256(json.dumps([stack.BUILD_ID, stack.MODEL, flags], sort_keys=True).encode())
     digest.update((stack.ROOT / 'tools/export.py').read_bytes())
     digest.update(patch_digest(greedy=args.greedy, gb10=export.gb10))
