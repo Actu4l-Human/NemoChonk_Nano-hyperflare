@@ -63,7 +63,9 @@ Select a profile via `--profile <name>` on `./start.sh` / `./scripts/prepare.sh`
 | Profile | Core family | Max MTP drafts | Verification | Export & kernel details |
 |---|---|---:|---|---|
 | `gdp-fast` (default) | `GDP_FAST` | 3 | `adaptive` | Recommended GB10 speed & memory profile: `--sm121-full-moe` + MXFP8 target GDP & `--lm-head-quantization mxfp8` + `--draft-vocab-size 65536` NVFP4 draft shortlist (lossy GDP & LM head) |
-| `draft` | `DRAFT` | 3 | `adaptive` | Recommended lossless-target profile: `--draft-head-quantization nvfp4` (7-draft export capacity, original target weights) |
+| `draft-fast` | `DRAFT_FAST` | 3 | `adaptive` | Recommended lossless-target profile: original target weights + `--sm121-full-moe` + `--draft-vocab-size 65536` NVFP4 draft shortlist. The target still verifies against all 262,144 tokens. |
+| `draft` | `DRAFT` | 3 | `adaptive` | Original target weights with `--draft-head-quantization nvfp4` (7-draft export capacity) |
+| `draft-slim` | `DRAFT_SLIM` | 3 | `adaptive` | Experimental: `draft-fast` + `--gdp-quantization slim12`, a lossless 12-bit layout for GDP `wqkv_gate` read by a Triton kernel in decode graphs of up to 16 rows ([details](#lossless-gdp-storage-experimental)) |
 | `control` | `CONTROL` | 3 | `adaptive` | Stock reference baseline: original target and draft head (`--mtp-draft-tokens 3 --include-no-mtp`) |
 | `native` | `CONTROL` | 0 | `adaptive` | Non-speculative serving on the `CONTROL` core |
 | `short` | `CONTROL` | 1 | `adaptive` | 1 MTP draft token on the `CONTROL` core |
@@ -147,6 +149,20 @@ python3.12 tools/bench_openai.py --url http://127.0.0.1:8888 --model NemoChonk-N
 
 On the same engine-neutral text and vision checks with one seed, `gdp-fast` (16 slots) scored 33/35 and 15/16, and Alzeo scored 34/35 and 15/16. Both engines answered "White" to one solid-color image.
 
+### Lossless GDP storage (experimental)
+
+`draft-slim` stores each GDP `wqkv_gate` weight as one byte of sign and mantissa plus a 4-bit exponent offset from a per-matrix base, which covers 99.99% of the Heretic weights. The few remaining weights are kept exactly in a per-row list, and the original BF16 bits rebuild from the layout (`tests/test_slim_bf16.py`). Decode graphs of up to 16 rows read 75% of the BF16 bytes. Prefill and 32-row graphs keep the BF16 tensor, so the core holds both and loads 2.6 GiB more than `draft-fast`.
+
+On its own, the kernel ran 18% faster than Triton and cuBLAS BF16 GEMV on an 18,432 × 3,072 `wqkv_gate`. In serving, b12x's BF16 GEMV is closer to peak bandwidth, so the gain shrinks. Over 3 rounds of `tools/bench_openai.py`, `draft-slim` cut GPU time per verify round against `draft-fast` by 0.6 to 1.5% at 1 client and 1.1 to 2.7% at 2 clients, and was mixed at 4 or more. End-to-end throughput was mixed. `draft-fast` cut verify rounds against `draft` by 7 to 8% at 1 client and 4 to 7% at 2 to 4 clients, with the same target weights.
+
+| GPU time per verify round, median of 3 rounds (ms) | `draft` | `draft-fast` | `draft-slim` |
+|---|---:|---:|---:|
+| 1 request, 4 tokens | 55.77 | 51.80 | 51.45 |
+| 2 requests, 4 tokens each | 65.87 | 61.94 | 61.14 |
+| 4 requests, 4 tokens each | 77.87 | 74.54 | 74.12 |
+
+For comparison, `gdp-fast` took 39.3 ms for 1 request because MXFP8 halves its GDP and LM head bytes. On the engine-neutral text and vision checks with one seed, `draft-fast` scored 32/35 and 14/16, and `draft-slim` scored 34/35 and 15/16. One seed cannot separate these differences from sampling noise.
+
 ### Quality, Vision, MMLU-Pro, and Long-Context Qualification
 
 Prepare evaluation dependencies and datasets outside the serving environment once:
@@ -221,7 +237,8 @@ python3.12 -m unittest discover -s tests -v
 │   ├── launch.py                # Profile registry, .env parser, locking, core preparation, and flare exec
 │   ├── stack.py                 # Host/GB10/CUDA 13+CUPTI checks, source fetching, uv & cargo builds
 │   ├── export.py                # Checkpoint SHA-256 & tensor-index verification + Ignition export/plan
-│   ├── recipe_patches.py        # Immutable temp-dir overlays for --greedy and GB10 SM121 profiles
+│   ├── recipe_patches.py        # Immutable temp-dir overlays for --greedy, GB10 SM121 and slim12 profiles
+│   ├── recipe_overlay/          # Recipe component files copied by overlays (slim_bf16.py)
 │   ├── bench.py                 # Serial chat benchmark and native timing/usage/draft validation
 │   ├── bench_load.py            # 1/2/4/8/16-client closed-loop throughput benchmark
 │   ├── bench_openai.py          # The same load against any OpenAI-compatible server (streaming + usage)

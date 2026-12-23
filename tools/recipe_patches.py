@@ -597,33 +597,139 @@ GB10_PATCHES: tuple[tuple[str, str, str], ...] = (
 )
 
 
-def _validate_bool_flags(*, greedy: bool, gb10: bool) -> None:
-    if type(greedy) is not bool or type(gb10) is not bool:
-        raise ValueError(f'greedy and gb10 must be booleans, got greedy={greedy!r}, gb10={gb10!r}')
+# Lossless 12-bit GDP wqkv_gate storage (--gdp-quantization slim12). New files copy verbatim.
+SLIM_FILES: dict[str, Path] = {
+    'components/slim_bf16.py': Path(__file__).resolve().parent / 'recipe_overlay/slim_bf16.py',
+}
+_GDP_CHECK = ('        if gdp_quantization not in (None, "mxfp8"):\n'
+              '            raise ValueError(f"gdp_quantization must be None or \'mxfp8\', got {gdp_quantization!r}")')
+_GDP_CHECK_SLIM = ('        if gdp_quantization not in (None, "mxfp8", "slim12"):\n'
+                   '            raise ValueError(f"gdp_quantization must be None, \'mxfp8\' or \'slim12\', got {gdp_quantization!r}")')
+SLIM_PATCHES: tuple[tuple[str, str, str], ...] = (
+    (
+        'components/linear.py',
+        '    if isinstance(weight, torch.Tensor):\n'
+        '        return UnquantizedProjection(source, weight, output, session=session, name=name, bias=bias)',
+        '    from .slim_bf16 import SlimBF16Weight, SlimProjection\n'
+        '    if isinstance(weight, SlimBF16Weight):\n'
+        '        if encoded is not None or bias is not None or source_activation != "identity":\n'
+        '            raise ValueError(f"{name}: slim BF16 projections take plain BF16 activations without bias")\n'
+        '        return SlimProjection(source, weight, output, session=session, name=name)\n'
+        '    if isinstance(weight, torch.Tensor):\n'
+        '        return UnquantizedProjection(source, weight, output, session=session, name=name, bias=bias)',
+    ),
+    (
+        'recipes/mistral5/decoder.py',
+        'def _is_mxfp8_weight(weight) -> bool:\n    return not isinstance(weight, torch.Tensor)',
+        'def _is_mxfp8_weight(weight) -> bool:\n'
+        '    from hyperflare_recipes.components.slim_bf16 import SlimBF16Weight\n'
+        '    return not isinstance(weight, (torch.Tensor, SlimBF16Weight))',
+    ),
+    (
+        'recipes/mistral5/recipe.py',
+        '        flag="--gdp-quantization",\n        choices=("mxfp8",),',
+        '        flag="--gdp-quantization",\n        choices=("mxfp8", "slim12"),',
+    ),
+    (
+        'recipes/mistral5/recipe.py',
+        '        if self.uses_low_vram_host_mapped_weights(context):\n            embed_bytes',
+        '        if self.gdp_quantization.gdp_quantization == "slim12" and context.world_size is not None:\n'
+        '            gdp_hidden, gdp_layers, qkv_gate_rows, _ = _gdp_mxfp8_dimensions(context.checkpoint)\n'
+        '            weights_bytes += 3 * gdp_hidden * gdp_layers * (qkv_gate_rows // context.world_size) // 2\n'
+        '        if self.uses_low_vram_host_mapped_weights(context):\n            embed_bytes',
+    ),
+    (
+        'recipes/mistral5/bootstrap.py',
+        '        if self.gdp_quantization not in (None, "mxfp8"):\n'
+        '            raise ValueError(\n'
+        '                f"gdp_quantization must be None or \'mxfp8\', got {self.gdp_quantization!r}"\n'
+        '            )',
+        '        if self.gdp_quantization not in (None, "mxfp8", "slim12"):\n'
+        '            raise ValueError(\n'
+        '                f"gdp_quantization must be None, \'mxfp8\' or \'slim12\', got {self.gdp_quantization!r}"\n'
+        '            )',
+    ),
+    (
+        'recipes/mistral5/weights.py',
+        '                f"draft_head_quantization must be None, \'nvfp4\', or \'mxfp8\', got {draft_head_quantization!r}"\n'
+        '            )\n' + _GDP_CHECK,
+        '                f"draft_head_quantization must be None, \'nvfp4\', or \'mxfp8\', got {draft_head_quantization!r}"\n'
+        '            )\n' + _GDP_CHECK_SLIM,
+    ),
+    (
+        'recipes/mistral5/weights.py',
+        '        """Load one complete fused decoder block (mixer + optional dense FFN or shortcut MoE)."""\n' + _GDP_CHECK,
+        '        """Load one complete fused decoder block (mixer + optional dense FFN or shortcut MoE)."""\n' + _GDP_CHECK_SLIM,
+    ),
+    (
+        'recipes/mistral5/weights.py',
+        '                quantize_mxfp8=(gdp_quantization == "mxfp8"),\n                temporary=temporary,\n            )',
+        '                quantize_mxfp8=(gdp_quantization == "mxfp8"),\n'
+        '                slim12=(gdp_quantization == "slim12"),\n'
+        '                temporary=temporary,\n            )',
+    ),
+    (
+        'recipes/mistral5/weights.py',
+        '        quantize_mxfp8: bool = False,\n        temporary: bool = False,\n    ) -> GDPWeights:',
+        '        quantize_mxfp8: bool = False,\n        slim12: bool = False,\n        temporary: bool = False,\n    ) -> GDPWeights:',
+    ),
+    (
+        'recipes/mistral5/weights.py',
+        '                row_ranges=(q_range, k_range, v_range, o_range),\n'
+        '                temporary=temporary,\n'
+        '            )\n'
+        '        w_decay_beta = self.load_bf16_linear_group(',
+        '                row_ranges=(q_range, k_range, v_range, o_range),\n'
+        '                temporary=temporary,\n'
+        '            )\n'
+        '            if slim12:\n'
+        '                from hyperflare_recipes.components.slim_bf16 import encode_slim_bf16\n'
+        '                wqkv_gate = encode_slim_bf16(wqkv_gate, allocate=None if temporary else persistent_empty)\n'
+        '        w_decay_beta = self.load_bf16_linear_group(',
+    ),
+)
 
 
-def selected_patches(*, greedy: bool = False, gb10: bool = False) -> tuple[tuple[str, str, str], ...]:
-    _validate_bool_flags(greedy=greedy, gb10=gb10)
+def _validate_bool_flags(**flags: bool) -> None:
+    if any(type(value) is not bool for value in flags.values()):
+        raise ValueError(f'patch selectors must be booleans, got {flags!r}')
+
+
+def selected_patches(*, greedy: bool = False, gb10: bool = False,
+                     slim: bool = False) -> tuple[tuple[str, str, str], ...]:
+    _validate_bool_flags(greedy=greedy, gb10=gb10, slim=slim)
     patches: list[tuple[str, str, str]] = []
     if greedy:
         patches.append(GREEDY_PATCH)
     if gb10:
         patches.extend(GB10_PATCHES)
+    if slim:
+        patches.extend(SLIM_PATCHES)
     return tuple(patches)
 
 
-def patch_digest(*, greedy: bool = False, gb10: bool = False) -> bytes:
+def patch_digest(*, greedy: bool = False, gb10: bool = False, slim: bool = False) -> bytes:
     """Return marker-digest bytes, preserving stock, greedy, and GB10 hashes verbatim."""
-    _validate_bool_flags(greedy=greedy, gb10=gb10)
-    if not gb10:
+    _validate_bool_flags(greedy=greedy, gb10=gb10, slim=slim)
+    if not gb10 and not slim:
         return b'mistral5:top_k=1' if greedy else b''
     payload = json.dumps(selected_patches(greedy=greedy, gb10=gb10), sort_keys=True).encode()
-    return b'mistral5:gb10:' + hashlib.sha256(payload).digest()
+    digest = b'mistral5:gb10:' + hashlib.sha256(payload).digest() if gb10 else b'mistral5:top_k=1' if greedy else b''
+    if slim:
+        files = {rel: hashlib.sha256(path.read_bytes()).hexdigest() for rel, path in SLIM_FILES.items()}
+        digest += b'mistral5:slim12:' + hashlib.sha256(json.dumps([SLIM_PATCHES, files], sort_keys=True).encode()).digest()
+    return digest
 
 
-def apply_patches(package_root: Path, *, greedy: bool = False, gb10: bool = False) -> None:
+def apply_patches(package_root: Path, *, greedy: bool = False, gb10: bool = False, slim: bool = False) -> None:
     """Apply exact single-occurrence patches to an isolated ``hyperflare_recipes`` copy."""
-    for rel_path, anchor, replacement in selected_patches(greedy=greedy, gb10=gb10):
+    if slim:
+        for rel_path, source_path in SLIM_FILES.items():
+            target = package_root / rel_path
+            if target.exists():
+                raise ValueError(f'Recipe already contains {rel_path}; refusing experimental export')
+            target.write_bytes(source_path.read_bytes())
+    for rel_path, anchor, replacement in selected_patches(greedy=greedy, gb10=gb10, slim=slim):
         target = package_root / rel_path
         source = target.read_text(encoding='utf-8')
         if source.count(anchor) != 1:

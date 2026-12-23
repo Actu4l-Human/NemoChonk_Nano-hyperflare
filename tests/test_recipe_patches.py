@@ -27,6 +27,23 @@ class RecipePatches(unittest.TestCase):
         finally:
             rp.GB10_PATCHES = original
 
+    def test_slim_digest_is_separate_and_tracks_the_overlay_file(self):
+        gb10 = rp.patch_digest(gb10=True)
+        slim = rp.patch_digest(gb10=True, slim=True)
+        self.assertTrue(slim.startswith(gb10))
+        self.assertNotEqual(slim, gb10)
+        self.assertNotEqual(rp.patch_digest(slim=True), b'')
+        with tempfile.TemporaryDirectory() as temp:
+            changed = Path(temp) / 'slim_bf16.py'
+            changed.write_bytes(rp.SLIM_FILES['components/slim_bf16.py'].read_bytes() + b'\n')
+            original = dict(rp.SLIM_FILES)
+            try:
+                rp.SLIM_FILES['components/slim_bf16.py'] = changed
+                self.assertNotEqual(rp.patch_digest(gb10=True, slim=True), slim)
+            finally:
+                rp.SLIM_FILES.clear()
+                rp.SLIM_FILES.update(original)
+
     def test_apply_patches_fails_closed_on_missing_or_duplicate_anchor(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -47,10 +64,13 @@ class RecipePatches(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             copy = Path(temp) / 'hyperflare_recipes'
             shutil.copytree(pinned, copy, ignore=shutil.ignore_patterns('__pycache__'))
-            rp.apply_patches(copy, greedy=True, gb10=True)
-            for rel_path in {path for path, _, _ in rp.selected_patches(greedy=True, gb10=True)}:
+            rp.apply_patches(copy, greedy=True, gb10=True, slim=True)
+            changed = {path for path, _, _ in rp.selected_patches(greedy=True, gb10=True, slim=True)}
+            for rel_path in changed | set(rp.SLIM_FILES):
                 source = (copy / rel_path).read_text(encoding='utf-8')
                 compile(source, str(copy / rel_path), 'exec')
+            with self.assertRaises(ValueError):
+                rp.apply_patches(copy, slim=True)
 
     def test_single_step_zero_predicted_ms_timings_are_accepted(self):
         reply = {

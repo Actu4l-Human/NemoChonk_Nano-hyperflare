@@ -30,6 +30,7 @@ class Export:
     drafts: int
     extra: tuple[str, ...] = ()
     gb10: bool = False
+    slim: bool = False
 
     def flags(self, *, slots, image_concurrency, autotune_effort):
         return ['--gpus', '0', '--max-concurrency', str(slots), '--image-concurrency', str(image_concurrency),
@@ -50,6 +51,10 @@ DRAFT = Export(7, ('--draft-head-quantization', 'nvfp4'))
 GDP = Export(7, (*DRAFT.extra, '--gdp-quantization', 'mxfp8'))
 GDP_SM121 = Export(7, (*GDP.extra, '--sm121-full-moe'), gb10=True)
 GDP_FAST = Export(7, (*GDP_SM121.extra, '--lm-head-quantization', 'mxfp8', '--draft-vocab-size', '65536'), gb10=True)
+# Original target weights: full-SM MoE and a draft shortlist change no target value.
+DRAFT_FAST = Export(7, (*DRAFT.extra, '--sm121-full-moe', '--draft-vocab-size', '65536'), gb10=True)
+# Experimental: GDP wqkv_gate in a lossless 12-bit layout for decode graphs of at most 16 rows.
+DRAFT_SLIM = Export(7, (*DRAFT_FAST.extra, '--gdp-quantization', 'slim12'), gb10=True, slim=True)
 PROFILES = {
     'control': Profile(CONTROL, 3), 'native': Profile(CONTROL, 0), 'short': Profile(CONTROL, 1),
     'draft': Profile(DRAFT, 3), 'deep': Profile(DRAFT, 7), 'draft-fixed': Profile(DRAFT, 3, 'fixed'),
@@ -57,6 +62,8 @@ PROFILES = {
     'gdp-aware': Profile(GDP, 3, 'aware'),
     'gdp-sm121': Profile(GDP_SM121, 3),
     'gdp-fast': Profile(GDP_FAST, 3),
+    'draft-fast': Profile(DRAFT_FAST, 3),
+    'draft-slim': Profile(DRAFT_SLIM, 3),
 }
 DEFAULT_PROFILE = 'gdp-fast'
 MAX_PARALLEL = 16
@@ -179,26 +186,26 @@ def configuration(state, *, thinking_budget=None):
 
 
 @contextmanager
-def recipe_root(build, *, greedy, gb10):
-    if not greedy and not gb10:
+def recipe_root(build, *, greedy, gb10, slim=False):
+    if not greedy and not gb10 and not slim:
         yield build
         return
     with tempfile.TemporaryDirectory(dir=build) as temp:
         root = Path(temp)
         package = Path('recipes/hyperflare_recipes')
         shutil.copytree(build / package, root / package, ignore=shutil.ignore_patterns('__pycache__'))
-        apply_patches(root / package, greedy=greedy, gb10=gb10)
+        apply_patches(root / package, greedy=greedy, gb10=gb10, slim=slim)
         yield root
 
 
-def prepare(state, build, marker, flags, plan, lock, *, greedy, gb10):
+def prepare(state, build, marker, flags, plan, lock, *, greedy, gb10, slim=False):
     python = stack.install(state, build, plan, lock)
     env = stack.environment(state)
     env['PATH'] = f"{python.parent}:{env['PATH']}"
     mode = 'plan' if plan else 'prepare'
     cmd = [python, '-Bs', stack.ROOT / 'tools/export.py', mode, *flags]
     entries = []
-    with recipe_root(build, greedy=greedy, gb10=gb10) as root:
+    with recipe_root(build, greedy=greedy, gb10=gb10, slim=slim) as root:
         env['PYTHONPATH'] = os.pathsep.join((str(root / 'recipes'), str(build / 'engine')))
         with subprocess.Popen(cmd, cwd=root, env=env, text=True, stdout=subprocess.PIPE,
                               pass_fds=(lock,)) as proc:
@@ -301,7 +308,11 @@ Profiles sharing one core (numbers are maximum MTP draft tokens):
   gdp-fast 3 (default)            recommended GB10 speed profile: SM121 full MoE
                                   + MXFP8 target GDP & LM head + 65,536-token NVFP4
                                   draft shortlist (lossy GDP & LM head)
-  draft 3, deep 7                 recommended lossless-target profile: NVFP4 draft head
+  draft-fast 3                    recommended lossless-target profile: original target
+                                  weights + SM121 full MoE + 65,536-token NVFP4 draft
+  draft 3, deep 7                 original target weights with NVFP4 draft head
+  draft-slim 3                    experimental: draft-fast + lossless 12-bit GDP
+                                  wqkv_gate for decode graphs of up to 16 rows
   native 0, short 1, control 3    reference baseline: original target and draft head
   gdp 3, gdp-deep 7               NVFP4 draft head + MXFP8 target GDP (lossy)
   draft-fixed 3, gdp-fixed 3      experimental: disable adaptive verification
@@ -393,7 +404,7 @@ Compare: python3.12 tools/bench.py --case retrieval --label gdp-fast''')
              *export.flags(slots=slots, image_concurrency=image_conc, autotune_effort=autotune), *extra_flags]
     digest = hashlib.sha256(json.dumps([stack.BUILD_ID, stack.MODEL, flags], sort_keys=True).encode())
     digest.update((stack.ROOT / 'tools/export.py').read_bytes())
-    digest.update(patch_digest(greedy=args.greedy, gb10=export.gb10))
+    digest.update(patch_digest(greedy=args.greedy, gb10=export.gb10, slim=export.slim))
     for blob in content_digests:
         digest.update(blob)
     if args.greedy:
@@ -432,7 +443,8 @@ Compare: python3.12 tools/bench.py --case retrieval --label gdp-fast''')
             for validator, ext_path, exp_sha in verified_inputs:
                 if validator(ext_path)['sha256'] != exp_sha:
                     raise ValueError(f'Input artifact changed concurrently before export: {ext_path}')
-            prepare(state, build, marker, flags, args.plan, lock, greedy=args.greedy, gb10=export.gb10)
+            prepare(state, build, marker, flags, args.plan, lock, greedy=args.greedy, gb10=export.gb10,
+                    slim=export.slim)
         if args.plan:
             return
         core = core_path(state, marker.read_text().rstrip('\n'))
