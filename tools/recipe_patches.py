@@ -605,7 +605,81 @@ _GDP_CHECK = ('        if gdp_quantization not in (None, "mxfp8"):\n'
               '            raise ValueError(f"gdp_quantization must be None or \'mxfp8\', got {gdp_quantization!r}")')
 _GDP_CHECK_SLIM = ('        if gdp_quantization not in (None, "mxfp8", "slim12"):\n'
                    '            raise ValueError(f"gdp_quantization must be None, \'mxfp8\' or \'slim12\', got {gdp_quantization!r}")')
+# These anchor on GB10_PATCHES text (--lm-head-quantization), so slim requires gb10.
 SLIM_PATCHES: tuple[tuple[str, str, str], ...] = (
+    (
+        'components/vocabulary.py',
+        '        if isinstance(weight, torch.Tensor):\n'
+        '            if plan_override is not None:\n'
+        '                raise ValueError("vocabulary projection plan_override requires a quantized head weight")\n'
+        '            self.projection = UnquantizedProjection(source, weight, local_output,\n'
+        '                session=session, name=f"{name}.projection")',
+        '        from .slim_bf16 import SlimBF16Weight, SlimProjection\n'
+        '        if isinstance(weight, SlimBF16Weight):\n'
+        '            if plan_override is not None:\n'
+        '                raise ValueError("vocabulary projection plan_override is not supported for SlimBF16Weight")\n'
+        '            self.projection = SlimProjection(source, weight, local_output,\n'
+        '                session=session, name=f"{name}.projection")\n'
+        '        elif isinstance(weight, torch.Tensor):\n'
+        '            if plan_override is not None:\n'
+        '                raise ValueError("vocabulary projection plan_override requires a quantized head weight")\n'
+        '            self.projection = UnquantizedProjection(source, weight, local_output,\n'
+        '                session=session, name=f"{name}.projection")',
+    ),
+    (
+        'recipes/mistral5/recipe.py',
+        '        flag="--lm-head-quantization",\n'
+        '        choices=("mxfp8", "nvfp4"),',
+        '        flag="--lm-head-quantization",\n'
+        '        choices=("mxfp8", "nvfp4", "slim12"),',
+    ),
+    (
+        'recipes/mistral5/recipe.py',
+        '        help="quantize target output.weight to MXFP8 (-720 MiB) or NVFP4 (-1104 MiB) with FP32 widened logits",',
+        '        help="quantize target output.weight to MXFP8 (-720 MiB) or NVFP4 (-1104 MiB) with FP32 widened logits, "\n'
+        '        "or add a lossless slim12 copy (+1152 MiB) read by decode graphs of up to 16 rows",',
+    ),
+    (
+        'recipes/mistral5/recipe.py',
+        '        if self.lm_head_quantization is not None and context.world_size is not None:\n'
+        '            bf16_lm = ',
+        '        if self.lm_head_quantization == "slim12" and context.world_size is not None:\n'
+        '            weights_bytes += 3 * (_VOCAB_SIZE // context.world_size) * hidden_size // 4\n'
+        '        elif self.lm_head_quantization is not None and context.world_size is not None:\n'
+        '            bf16_lm = ',
+    ),
+    (
+        'recipes/mistral5/weights.py',
+        '        if lm_head_quantization not in (None, "mxfp8", "nvfp4"):\n'
+        '            raise ValueError(f"lm_head_quantization must be None, \'mxfp8\', or \'nvfp4\', got {lm_head_quantization!r}")',
+        '        if lm_head_quantization not in (None, "mxfp8", "nvfp4", "slim12"):\n'
+        '            raise ValueError(\n'
+        '                f"lm_head_quantization must be None, \'mxfp8\', \'nvfp4\' or \'slim12\', got {lm_head_quantization!r}"\n'
+        '            )',
+    ),
+    (
+        'recipes/mistral5/weights.py',
+        '            raw_lm_head = loader.load_lm_head(temporary=lm_head_quantization is not None)',
+        # slim12 keeps the BF16 head for graphs above MAX_SLIM_ROWS, so it must persist.
+        '            raw_lm_head = loader.load_lm_head(temporary=lm_head_quantization not in (None, "slim12"))',
+    ),
+    (
+        'recipes/mistral5/weights.py',
+        '                lm_head = (\n'
+        '                    raw_lm_head\n'
+        '                    if lm_head_quantization is None\n'
+        '                    else _quantize_draft_head(raw_lm_head, lm_head_quantization, norm_weight=norm)\n'
+        '                )',
+        '                if lm_head_quantization == "slim12":\n'
+        '                    from hyperflare_recipes.components.slim_bf16 import encode_slim_bf16\n'
+        '                    lm_head = encode_slim_bf16(raw_lm_head, allocate=persistent_empty)\n'
+        '                else:\n'
+        '                    lm_head = (\n'
+        '                        raw_lm_head\n'
+        '                        if lm_head_quantization is None\n'
+        '                        else _quantize_draft_head(raw_lm_head, lm_head_quantization, norm_weight=norm)\n'
+        '                    )',
+    ),
     (
         'components/linear.py',
         '    if isinstance(weight, torch.Tensor):\n'
@@ -698,6 +772,8 @@ def _validate_bool_flags(**flags: bool) -> None:
 def selected_patches(*, greedy: bool = False, gb10: bool = False,
                      slim: bool = False) -> tuple[tuple[str, str, str], ...]:
     _validate_bool_flags(greedy=greedy, gb10=gb10, slim=slim)
+    if slim and not gb10:
+        raise ValueError('slim12 patches extend the GB10 patches; select gb10=True')
     patches: list[tuple[str, str, str]] = []
     if greedy:
         patches.append(GREEDY_PATCH)

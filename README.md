@@ -63,9 +63,11 @@ Select a profile via `--profile <name>` on `./start.sh` / `./scripts/prepare.sh`
 | Profile | Core family | Max MTP drafts | Verification | Export & kernel details |
 |---|---|---:|---|---|
 | `gdp-fast` (default) | `GDP_FAST` | 3 | `adaptive` | Recommended GB10 speed & memory profile: `--sm121-full-moe` + MXFP8 target GDP & `--lm-head-quantization mxfp8` + `--draft-vocab-size 65536` NVFP4 draft shortlist (lossy GDP & LM head) |
-| `draft-fast` | `DRAFT_FAST` | 3 | `adaptive` | Recommended lossless-target profile: original target weights + `--sm121-full-moe` + `--draft-vocab-size 65536` NVFP4 draft shortlist. The target still verifies against all 262,144 tokens. |
+| `draft-slim-head` | `DRAFT_SLIM_HEAD` | 3 | `adaptive` | Recommended lossless-target profile: `draft-fast` + `--lm-head-quantization slim12`, a bit-exact 12-bit copy of the LM head read by decode graphs of up to 16 rows (+1.15 GiB, [details](#lossless-12-bit-storage-experimental)) |
+| `draft-fast` | `DRAFT_FAST` | 3 | `adaptive` | Lossless-target profile without slim layouts: original target weights + `--sm121-full-moe` + `--draft-vocab-size 65536` NVFP4 draft shortlist. The target still verifies against all 262,144 tokens. |
 | `draft` | `DRAFT` | 3 | `adaptive` | Original target weights with `--draft-head-quantization nvfp4` (7-draft export capacity) |
-| `draft-slim` | `DRAFT_SLIM` | 3 | `adaptive` | Experimental: `draft-fast` + `--gdp-quantization slim12`, a lossless 12-bit layout for GDP `wqkv_gate` read by a Triton kernel in decode graphs of up to 16 rows ([details](#lossless-gdp-storage-experimental)) |
+| `draft-slim` | `DRAFT_SLIM` | 3 | `adaptive` | Experimental: `draft-fast` + `--gdp-quantization slim12`, a lossless 12-bit layout for GDP `wqkv_gate` read by a Triton kernel in decode graphs of up to 16 rows ([details](#lossless-12-bit-storage-experimental)) |
+| `draft-slim-all` | `DRAFT_SLIM_ALL` | 3 | `adaptive` | Experimental: both slim12 layouts (GDP `wqkv_gate` and LM head) |
 | `control` | `CONTROL` | 3 | `adaptive` | Stock reference baseline: original target and draft head (`--mtp-draft-tokens 3 --include-no-mtp`) |
 | `native` | `CONTROL` | 0 | `adaptive` | Non-speculative serving on the `CONTROL` core |
 | `short` | `CONTROL` | 1 | `adaptive` | 1 MTP draft token on the `CONTROL` core |
@@ -149,19 +151,25 @@ python3.12 tools/bench_openai.py --url http://127.0.0.1:8888 --model NemoChonk-N
 
 On the same engine-neutral text and vision checks with one seed, `gdp-fast` (16 slots) scored 33/35 and 15/16, and Alzeo scored 34/35 and 15/16. Both engines answered "White" to one solid-color image.
 
-### Lossless GDP storage (experimental)
+### Lossless 12-bit storage (experimental)
 
-`draft-slim` stores each GDP `wqkv_gate` weight as one byte of sign and mantissa plus a 4-bit exponent offset from a per-matrix base, which covers 99.99% of the Heretic weights. The few remaining weights are kept exactly in a per-row list, and the original BF16 bits rebuild from the layout (`tests/test_slim_bf16.py`). Decode graphs of up to 16 rows read 75% of the BF16 bytes. Prefill and 32-row graphs keep the BF16 tensor, so the core holds both and loads 2.6 GiB more than `draft-fast`.
+The slim12 layout stores each BF16 weight as one byte of sign and mantissa plus a 4-bit exponent offset from a per-matrix base. Weights outside the 16-exponent window are kept exactly in a per-row list, and the original BF16 bits rebuild from the layout (`tests/test_slim_bf16.py`). Decode graphs of up to 16 rows read 75% of the BF16 bytes through a Triton kernel that accumulates in FP32 and stores in the output's dtype. Larger graphs and prefill keep the BF16 tensor, so a core holds both copies.
 
-On its own, the kernel ran 18% faster than Triton and cuBLAS BF16 GEMV on an 18,432 × 3,072 `wqkv_gate`. In serving, b12x's BF16 GEMV is closer to peak bandwidth, so the gain shrinks. Over 3 rounds of `tools/bench_openai.py`, `draft-slim` cut GPU time per verify round against `draft-fast` by 0.6 to 1.5% at 1 client and 1.1 to 2.7% at 2 clients, and was mixed at 4 or more. End-to-end throughput was mixed. `draft-fast` cut verify rounds against `draft` by 7 to 8% at 1 client and 4 to 7% at 2 to 4 clients, with the same target weights.
+- `--gdp-quantization slim12` covers the GDP `wqkv_gate` weights (+2.6 GiB).
+- `--lm-head-quantization slim12` covers the 262,144 × 3,072 LM head (+1.15 GiB). It rebuilds bit-exact with 104,951 outlier weights (0.013%, at most 6 per row). On its own, the kernel computed FP32 logits in 5.27 ms against 6.86 ms for cuBLAS BF16 at 4 rows (23% faster), and 22.5% faster at 16 rows. Its largest difference from an FP64 reference was 2.3e-5, which comes from FP32 accumulation order.
 
-| GPU time per verify round, median of 3 rounds (ms) | `draft` | `draft-fast` | `draft-slim` |
-|---|---:|---:|---:|
-| 1 request, 4 tokens | 55.77 | 51.80 | 51.45 |
-| 2 requests, 4 tokens each | 65.87 | 61.94 | 61.14 |
-| 4 requests, 4 tokens each | 77.87 | 74.54 | 74.12 |
+On Hyperflare v0.7.10, over 3 rounds of `tools/bench_openai.py` at 1 to 16 clients, `draft-slim-head` cut GPU time per verify round against `draft-fast` in all 9 paired rounds at 1 to 4 requests. It was flat at 16 requests and mixed at 6 to 8. `draft-slim-all` cut more at 1 to 4 requests but was 6% slower at 8 requests in 2 of 3 rounds, so it stays experimental.
 
-For comparison, `gdp-fast` took 39.3 ms for 1 request because MXFP8 halves its GDP and LM head bytes. On the engine-neutral text and vision checks with one seed, `draft-fast` scored 32/35 and 14/16, and `draft-slim` scored 34/35 and 15/16. One seed cannot separate these differences from sampling noise.
+| GPU time per verify round, median of 3 rounds (ms) | `draft-fast` | `draft-slim-head` | `draft-slim-all` | `gdp-fast` (lossy) |
+|---|---:|---:|---:|---:|
+| 1 request | 51.86 | 50.64 (-2.8%) | 49.73 (-4.9%) | 37.60 |
+| 2 requests | 61.68 | 60.08 (-2.6%) | 59.13 (-3.8%) | 48.01 |
+| 4 requests | 73.11 | 71.03 (-3.4%) | 69.75 (-4.9%) | 57.89 |
+| 16 requests | 97.35 | 97.10 (-0.7%) | 97.20 (-0.2%) | 85.83 |
+
+At 1 client, per-request decode speed for `draft-slim-head` rose 8.3% against `draft-fast` (median, 3 of 3 rounds higher). End-to-end totals at 2 to 16 clients moved with the varying output lengths and were not consistent in every round. On the engine-neutral text and vision checks with one seed, `draft-fast` scored 33/35 and 15/16, `draft-slim-head` 34/35 and 15/16, and `draft-slim-all` 33/35 and 14/16. One seed cannot separate these differences from sampling noise. `gdp-fast` stays the default because MXFP8 halves its GDP and LM head bytes.
+
+The slim12 patches anchor on exact recipe text, so a recipe pin bump can break them. Only the slim profiles fail, and the export refuses to run rather than build something wrong.
 
 ### Quality, Vision, MMLU-Pro, and Long-Context Qualification
 

@@ -55,6 +55,9 @@ GDP_FAST = Export(7, (*GDP_SM121.extra, '--lm-head-quantization', 'mxfp8', '--dr
 DRAFT_FAST = Export(7, (*DRAFT.extra, '--sm121-full-moe', '--draft-vocab-size', '65536'), gb10=True)
 # Experimental: GDP wqkv_gate in a lossless 12-bit layout for decode graphs of at most 16 rows.
 DRAFT_SLIM = Export(7, (*DRAFT_FAST.extra, '--gdp-quantization', 'slim12'), gb10=True, slim=True)
+# Experimental: a lossless 12-bit copy of the 262,144-row LM head for the same small decode graphs.
+DRAFT_SLIM_HEAD = Export(7, (*DRAFT_FAST.extra, '--lm-head-quantization', 'slim12'), gb10=True, slim=True)
+DRAFT_SLIM_ALL = Export(7, (*DRAFT_SLIM.extra, '--lm-head-quantization', 'slim12'), gb10=True, slim=True)
 PROFILES = {
     'control': Profile(CONTROL, 3), 'native': Profile(CONTROL, 0), 'short': Profile(CONTROL, 1),
     'draft': Profile(DRAFT, 3), 'deep': Profile(DRAFT, 7), 'draft-fixed': Profile(DRAFT, 3, 'fixed'),
@@ -64,6 +67,8 @@ PROFILES = {
     'gdp-fast': Profile(GDP_FAST, 3),
     'draft-fast': Profile(DRAFT_FAST, 3),
     'draft-slim': Profile(DRAFT_SLIM, 3),
+    'draft-slim-head': Profile(DRAFT_SLIM_HEAD, 3),
+    'draft-slim-all': Profile(DRAFT_SLIM_ALL, 3),
 }
 DEFAULT_PROFILE = 'gdp-fast'
 MAX_PARALLEL = 16
@@ -78,7 +83,7 @@ DEFAULT_PREFIX_CACHE_GIB = 8
 
 # Helios scores prefix survival as p**alpha. Keep the ordinary forecast for batches 1 and 2.
 BATCH_ALPHA = '2:1,4:0.75'
-AWARE_ANCHOR = '    config["scheduler_policy"] = args.scheduler_policy.into();'
+AWARE_ANCHOR = '    config["scheduler_policy"] = args.server.scheduler_policy.into();'
 AWARE_PATCH = f'{AWARE_ANCHOR}\n    config["mtp_adaptive_verification_alpha"] = "{BATCH_ALPHA}".into();'
 
 
@@ -308,11 +313,14 @@ Profiles sharing one core (numbers are maximum MTP draft tokens):
   gdp-fast 3 (default)            recommended GB10 speed profile: SM121 full MoE
                                   + MXFP8 target GDP & LM head + 65,536-token NVFP4
                                   draft shortlist (lossy GDP & LM head)
-  draft-fast 3                    recommended lossless-target profile: original target
-                                  weights + SM121 full MoE + 65,536-token NVFP4 draft
+  draft-slim-head 3               recommended lossless-target profile: draft-fast +
+                                  bit-exact 12-bit LM head for decode graphs <= 16 rows
+  draft-fast 3                    lossless-target profile without slim layouts: original
+                                  target weights + SM121 full MoE + 65,536-token NVFP4 draft
   draft 3, deep 7                 original target weights with NVFP4 draft head
   draft-slim 3                    experimental: draft-fast + lossless 12-bit GDP
                                   wqkv_gate for decode graphs of up to 16 rows
+  draft-slim-all 3                experimental: both lossless 12-bit layouts
   native 0, short 1, control 3    reference baseline: original target and draft head
   gdp 3, gdp-deep 7               NVFP4 draft head + MXFP8 target GDP (lossy)
   draft-fixed 3, gdp-fixed 3      experimental: disable adaptive verification

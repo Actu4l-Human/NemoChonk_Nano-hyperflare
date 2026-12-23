@@ -11,7 +11,8 @@ returns the original bits.
 
 Graphs with at most ``MAX_SLIM_ROWS`` activation rows read only the planes (75% of the BF16 bytes).
 Larger graphs, including 32-row verify graphs and prefill, keep the original BF16 tensor and b12x's
-projection: on GB10 the slim kernel lost to b12x at 32 rows.
+projection: on GB10 the slim kernel lost to b12x at 32 rows. The kernel stores in the output's dtype,
+so a vocabulary head writes FP32 logits from the same FP32 accumulator.
 """
 from __future__ import annotations
 
@@ -30,6 +31,11 @@ BLOCK = 128
 MAX_SLIM_ROWS = 16
 # (BN, num_warps, num_stages) for up to 16 rows, from a GB10 sweep on 18432 x 3072.
 SCHEDULE = (32, 8, 5)
+# Vocabulary heads (N >= VOCAB_ROWS), from a GB10 sweep on the 262144 x 3072 LM head.
+VOCAB_ROWS = 65536
+VOCAB_SCHEDULE = (16, 4, 5)
+# Rows encoded per pass; bounds the INT32 temporaries for a 262144-row head to about 1 GiB.
+ENCODE_ROWS = 16384
 
 
 @weight_container(("bf16", "lo", "hi", "row_ptr", "col", "true_values", "coded_values"))
@@ -49,6 +55,14 @@ class SlimBF16Weight:
     def shape(self):
         return self.bf16.shape
 
+    @property
+    def out_features(self):
+        return int(self.bf16.shape[0])
+
+    @property
+    def in_features(self):
+        return int(self.bf16.shape[1])
+
 
 def _store(tensor, allocate):
     if allocate is None:
@@ -65,26 +79,47 @@ def encode_slim_bf16(weight: torch.Tensor, *, allocate=None) -> SlimBF16Weight:
     n, k = weight.shape
     if k % BLOCK:
         raise ValueError(f'slim BF16 encoding needs K divisible by {BLOCK}, got {k}')
-    bits = weight.view(torch.int16).to(torch.int32) & 0xFFFF
-    exponent = (bits >> 7) & 0xFF
-    histogram = torch.bincount(exponent.flatten(), minlength=256)
+    device = weight.device
+    histogram = torch.zeros(256, dtype=torch.int64, device=device)
+    for start in range(0, n, ENCODE_ROWS):
+        exponent = (weight[start:start + ENCODE_ROWS].view(torch.int16).to(torch.int32) >> 7) & 0xFF
+        histogram += torch.bincount(exponent.flatten(), minlength=256)
     base = int(histogram.unfold(0, 16, 1).sum(1).argmax())
-    in_window = (exponent >= base) & (exponent <= base + 15)
-    offset = torch.where(in_window, exponent - base, torch.zeros_like(exponent))
-    lo = (((bits >> 8) & 0x80) | (bits & 0x7F)).to(torch.uint8)
-    pairs = offset.view(n, k // BLOCK, 2, BLOCK // 2)
-    hi = (pairs[:, :, 0] | (pairs[:, :, 1] << 4)).to(torch.uint8).reshape(n, k // 2)
-    rows, cols = torch.nonzero(~in_window, as_tuple=True)
-    coded = ((((bits >> 8) & 0x80) << 8) | (base << 7) | (bits & 0x7F))[rows, cols]
-    counts = torch.bincount(rows, minlength=n)
-    row_ptr = torch.zeros(n + 1, dtype=torch.int32, device=weight.device)
+
+    def plane(shape):
+        if allocate is None:
+            return torch.empty(shape, dtype=torch.uint8, device=device)
+        return allocate(shape, torch.uint8, device)
+
+    lo, hi = plane((n, k)), plane((n, k // 2))
+    counts = torch.zeros(n, dtype=torch.int64, device=device)
+    cols, true_parts, coded_parts = [], [], []
+    for start in range(0, n, ENCODE_ROWS):
+        chunk = weight[start:start + ENCODE_ROWS]
+        rows_here = chunk.shape[0]
+        bits = chunk.view(torch.int16).to(torch.int32) & 0xFFFF
+        exponent = (bits >> 7) & 0xFF
+        in_window = (exponent >= base) & (exponent <= base + 15)
+        offset = torch.where(in_window, exponent - base, torch.zeros_like(exponent))
+        lo[start:start + rows_here] = (((bits >> 8) & 0x80) | (bits & 0x7F)).to(torch.uint8)
+        pairs = offset.view(rows_here, k // BLOCK, 2, BLOCK // 2)
+        hi[start:start + rows_here] = (pairs[:, :, 0] | (pairs[:, :, 1] << 4)).to(torch.uint8).reshape(rows_here, k // 2)
+        rows, col = torch.nonzero(~in_window, as_tuple=True)
+        if rows.numel():
+            counts[start:start + rows_here] = torch.bincount(rows, minlength=rows_here)
+            cols.append(col.to(torch.int32))
+            true_parts.append(chunk[rows, col])
+            coded_parts.append(((((bits >> 8) & 0x80) << 8) | (base << 7) | (bits & 0x7F))[rows, col]
+                               .to(torch.int16).view(torch.bfloat16))
+        del bits, exponent, in_window, offset, pairs
+    row_ptr = torch.zeros(n + 1, dtype=torch.int32, device=device)
     row_ptr[1:] = torch.cumsum(counts, 0)
     # Keep every plane non-empty so the kernel's masked loads always have a valid base address.
-    col = cols.to(torch.int32) if cols.numel() else torch.zeros(1, dtype=torch.int32, device=weight.device)
-    true_values = weight[rows, cols] if cols.numel() else torch.zeros(1, dtype=torch.bfloat16, device=weight.device)
-    coded_values = (coded.to(torch.int16).view(torch.bfloat16) if cols.numel()
-                    else torch.zeros(1, dtype=torch.bfloat16, device=weight.device))
-    planes = [_store(t.contiguous(), allocate) for t in (lo, hi, row_ptr, col, true_values, coded_values)]
+    col = torch.cat(cols) if cols else torch.zeros(1, dtype=torch.int32, device=device)
+    true_values = torch.cat(true_parts) if cols else torch.zeros(1, dtype=torch.bfloat16, device=device)
+    coded_values = torch.cat(coded_parts) if cols else torch.zeros(1, dtype=torch.bfloat16, device=device)
+    small = [_store(t.contiguous(), allocate) for t in (row_ptr, col, true_values, coded_values)]
+    planes = [lo, hi, *small]
     for tensor in planes:
         record_numeric_tensor(tensor)
     return SlimBF16Weight(weight, *planes, base=base, max_row_outliers=int(counts.max()) if n else 0)
@@ -137,11 +172,11 @@ def _slim_gemv(X, LO, HI, ROW_PTR, COL, TRUE, CODED, OUT, M, N, K: tl.constexpr,
         x = tl.load(X + rm[:, None] * K + column[None, :], mask=m_mask[:, None] & present[None, :], other=0.0).to(tl.float32)
         acc += x * true[None, :]
         acc -= x * coded[None, :]
-    tl.store(OUT + rm[:, None] * N + rn[None, :], acc.to(tl.bfloat16), mask=m_mask[:, None] & n_mask[None, :])
+    tl.store(OUT + rm[:, None] * N + rn[None, :], acc.to(OUT.dtype.element_ty), mask=m_mask[:, None] & n_mask[None, :])
 
 
 def slim_schedule(rows: int, n: int, k: int, weight: SlimBF16Weight):
-    bn, warps, stages = SCHEDULE
+    bn, warps, stages = VOCAB_SCHEDULE if n >= VOCAB_ROWS else SCHEDULE
     options = dict(K=k, BASE=weight.base, BM=16, BN=bn, MAX_OUTLIERS=weight.max_row_outliers,
                    num_warps=warps, num_stages=stages)
     return (triton.cdiv(n, bn), 1, 1), options
