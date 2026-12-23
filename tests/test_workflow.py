@@ -114,6 +114,12 @@ class Workflow(unittest.TestCase):
         bad_fused = self.cli('./start.sh', '--dry-run', FUSED_FP8_PREFILL='2')
         self.assertNotEqual(bad_fused.returncode, 0)
 
+        scored_marker, scored_cmd = marker_and_export(extra_env={'PROMPT_LOGPROBS': '1'})
+        self.assertNotEqual(scored_marker, base_marker)
+        self.assertEqual(scored_cmd, base_cmd + ' --prompt-logprobs')
+        self.assertEqual(marker_and_export(extra_env={'PROMPT_LOGPROBS': '0'})[0], base_marker)
+        self.assertNotEqual(self.cli('./start.sh', '--dry-run', PROMPT_LOGPROBS='yes').returncode, 0)
+
         bad_native = self.cli('./start.sh', '--dry-run', '--profile', 'native', '--mtp-overlay', str(overlay))
         self.assertNotEqual(bad_native.returncode, 0)
         bad_img = self.cli('./start.sh', '--dry-run', '--image-concurrency', '5')

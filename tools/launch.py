@@ -75,7 +75,7 @@ def configure():
     keys = {'STATE_DIR', 'CUDA_HOME', 'FLARE_PROFILE', 'PREPARE', 'HF_HUB_OFFLINE',
             'PORT', 'PARALLEL', 'CONTEXT', 'PREFIX_CACHE_GIB', 'PREFIX_WORK_PERCENT',
             'SCHEDULER_POLICY', 'THINKING_BUDGET', 'IMAGE_CONCURRENCY', 'AUTOTUNE_EFFORT',
-            'STEERING_SIDECAR', 'MTP_OVERLAY', 'MTP_LOCAL_WINDOW', 'FUSED_FP8_PREFILL'}
+            'STEERING_SIDECAR', 'MTP_OVERLAY', 'MTP_LOCAL_WINDOW', 'FUSED_FP8_PREFILL', 'PROMPT_LOGPROBS'}
     for n, line in enumerate(path.read_text().splitlines(), 1):
         line = line.strip()
         if not line or line.startswith('#'):
@@ -149,6 +149,10 @@ def resolve_mtp_local_window(cli_value=None):
 def resolve_fused_fp8_prefill():
     # FlashInfer reads B12X_FUSED_FP8_PREFILL while planning the DSA indexer route on SM121.
     return number('FUSED_FP8_PREFILL', 0, 0, 1) == 1
+
+
+def resolve_prompt_logprobs():
+    return number('PROMPT_LOGPROBS', 0, 0, 1) == 1
 
 
 def resolve_user_path(raw, label):
@@ -387,6 +391,9 @@ Compare: python3.12 tools/bench.py --case retrieval --label gdp-fast''')
         extra_flags.extend(['--mtp-local-window', str(local_window)])
     if fused_prefill:
         content_digests.append(b'B12X_FUSED_FP8_PREFILL=1')
+    if resolve_prompt_logprobs():
+        extra_flags.append('--prompt-logprobs')
+        print('Prompt logprobs enabled: scored prefill graphs in a separate core (less KV capacity).', flush=True)
 
     config = configuration(state, thinking_budget=args.thinking_budget)
     flags = ['export', 'nemochonk-heretic', '--config', str(state / 'config.toml'),
