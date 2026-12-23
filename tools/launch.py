@@ -31,7 +31,7 @@ class Export:
     extra: tuple[str, ...] = ()
     gb10: bool = False
 
-    def flags(self, *, image_concurrency=1, autotune_effort='default'):
+    def flags(self, *, image_concurrency, autotune_effort):
         return ['--gpus', '0', '--max-concurrency', '4', '--image-concurrency', str(image_concurrency),
                 '--prefill-chunk-size', '4096', '--autotune-effort', autotune_effort,
                 '--mtp-draft-tokens', str(self.drafts), '--speculative-token-capacity', '32',
@@ -59,7 +59,6 @@ PROFILES = {
     'gdp-fast': Profile(GDP_FAST, 3),
 }
 DEFAULT_PROFILE = 'gdp-fast'
-# Two Pixtral slots: +21% median paired image throughput on GB10 for +0.09 GiB fixed memory.
 DEFAULT_IMAGE_CONCURRENCY = 2
 DEFAULT_PREFIX_WORK_PERCENT = 25
 

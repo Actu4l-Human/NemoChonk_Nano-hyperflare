@@ -89,7 +89,7 @@ Select a profile via `--profile <name>` on `./start.sh` / `./scripts/prepare.sh`
 | `FLARE_PROFILE` | `gdp-fast` | Any profile in the table above (`draft` keeps original unquantized target weights; `control` is stock reference) |
 | `PORT` | `8888` | `1..65535` (binds strictly to `127.0.0.1` with `--no-advertise`) |
 | `PARALLEL` | `4` | `1..4` (`--max-concurrency`) |
-| `IMAGE_CONCURRENCY` | `2` | `1..4` active Pixtral vision slots exported into the core (`--image-concurrency`); `2` measured +21% median paired image throughput over `1` on GB10 for +0.09 GiB fixed memory |
+| `IMAGE_CONCURRENCY` | `2` | `1..4` active Pixtral vision slots (`--image-concurrency`). Changing this setting requires a separate export. |
 | `AUTOTUNE_EFFORT` | `default` | `off`, `default`, or `audit` (`--autotune-effort`) |
 | `CONTEXT` | `1048576` | `4096..4194304` shared KV cache tokens (`--kv-cache-limit`); per-request model max is `1,048,576` (256K recommended ceiling for unassisted exact needle retrieval) |
 | `PREFIX_CACHE_GIB` | `0` | `0..8` GiB optional host prefix spillover cache (`--prefix-cache-memory`; `0` uses in-pool GPU continuation snapshot slots) |
