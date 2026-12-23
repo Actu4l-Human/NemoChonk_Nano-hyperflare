@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python 3.12 CPU tests & dry-run previews
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements/eval.txt
+
+      - name: Install evaluation test dependencies
+        run: python3.12 -m pip install --only-binary=:all: -r requirements/eval.txt
+
+      - name: Byte-compile tools and tests
+        run: python3.12 -EBs -m py_compile tools/*.py tests/*.py
+
+      - name: Run unit tests
+        run: python3.12 -EBs -m unittest discover -s tests -v
+
+      - name: Verify dry-run launch previews across all profiles
+        run: |
+          python3.12 -EBs - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, 'tools')
+          from launch import PROFILES
+          for greedy in ((), ('--greedy',)):
+              for profile in PROFILES:
+                  out = subprocess.check_output(['./start.sh', '--dry-run', '--profile', profile, *greedy], text=True)
+                  assert '--verify-weights --offline' in out, (profile, greedy)
+          print(f'Verified {len(PROFILES) * 2} launch previews.')
+          PY

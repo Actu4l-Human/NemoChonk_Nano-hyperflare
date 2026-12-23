@@ -17,8 +17,12 @@ import sys
 import tempfile
 from typing import Literal
 
+from distill_mtp import validate_overlay
 import stack
 from recipe_patches import apply_patches, patch_digest
+from steering import validate_sidecar
+
+AUTOTUNE_EFFORTS = ('off', 'default', 'audit')
 
 
 @dataclass(frozen=True)
@@ -27,9 +31,9 @@ class Export:
     extra: tuple[str, ...] = ()
     gb10: bool = False
 
-    def flags(self):
-        return ['--gpus', '0', '--max-concurrency', '4', '--image-concurrency', '1',
-                '--prefill-chunk-size', '4096', '--autotune-effort', 'default',
+    def flags(self, *, image_concurrency=1, autotune_effort='default'):
+        return ['--gpus', '0', '--max-concurrency', '4', '--image-concurrency', str(image_concurrency),
+                '--prefill-chunk-size', '4096', '--autotune-effort', autotune_effort,
                 '--mtp-draft-tokens', str(self.drafts), '--speculative-token-capacity', '32',
                 '--include-no-mtp', *self.extra]
 
@@ -55,6 +59,8 @@ PROFILES = {
     'gdp-fast': Profile(GDP_FAST, 3),
 }
 DEFAULT_PROFILE = 'gdp-fast'
+# Two Pixtral slots: +21% median paired image throughput on GB10 for +0.09 GiB fixed memory.
+DEFAULT_IMAGE_CONCURRENCY = 2
 DEFAULT_PREFIX_WORK_PERCENT = 25
 
 # Helios scores prefix survival as p**alpha. Keep the ordinary forecast for batches 1 and 2.
@@ -69,7 +75,8 @@ def configure():
         return
     keys = {'STATE_DIR', 'CUDA_HOME', 'FLARE_PROFILE', 'PREPARE', 'HF_HUB_OFFLINE',
             'PORT', 'PARALLEL', 'CONTEXT', 'PREFIX_CACHE_GIB', 'PREFIX_WORK_PERCENT',
-            'SCHEDULER_POLICY', 'THINKING_BUDGET'}
+            'SCHEDULER_POLICY', 'THINKING_BUDGET', 'IMAGE_CONCURRENCY', 'AUTOTUNE_EFFORT',
+            'STEERING_SIDECAR', 'MTP_OVERLAY', 'MTP_LOCAL_WINDOW'}
     for n, line in enumerate(path.read_text().splitlines(), 1):
         line = line.strip()
         if not line or line.startswith('#'):
@@ -116,6 +123,38 @@ def resolve_thinking_budget(cli_value=None):
             raise ValueError('--thinking-budget must be an integer in 0..32768')
         return cli_value
     return number('THINKING_BUDGET', 0, 0, 32768)
+
+
+def resolve_image_concurrency(cli_value=None):
+    if cli_value is not None:
+        if not 1 <= cli_value <= 4:
+            raise ValueError('--image-concurrency must be an integer in 1..4')
+        return cli_value
+    return number('IMAGE_CONCURRENCY', DEFAULT_IMAGE_CONCURRENCY, 1, 4)
+
+
+def resolve_autotune_effort(cli_value=None):
+    effort = cli_value if cli_value is not None else os.getenv('AUTOTUNE_EFFORT', 'default')
+    if effort not in AUTOTUNE_EFFORTS:
+        raise ValueError(f'AUTOTUNE_EFFORT must be one of {", ".join(AUTOTUNE_EFFORTS)}')
+    return effort
+
+
+def resolve_mtp_local_window(cli_value=None):
+    window = cli_value if cli_value is not None else number('MTP_LOCAL_WINDOW', 0, 0, 65536)
+    if window and not 16 <= window <= 65536:
+        raise ValueError('--mtp-local-window must be 0 or an integer in 16..65536')
+    return window
+
+
+def resolve_user_path(raw, label):
+    if not raw.strip():
+        raise ValueError(f'{label} must not be empty')
+    expanded = Path(raw).expanduser()
+    if not expanded.is_absolute():
+        base = Path(os.environ.get('FLARE_CALLER_CWD') or os.getcwd())
+        expanded = base / expanded
+    return expanded.resolve()
 
 
 def configuration(state, *, thinking_budget=None):
@@ -270,6 +309,16 @@ Compare: python3.12 tools/bench.py --case retrieval --label gdp-fast''')
     parser.add_argument('--plan', action='store_true', help='run Ignition planning and metadata checks without weights')
     parser.add_argument('--thinking-budget', type=int, default=None,
                         help='server-wide thinking_token_budget in 0..32768 (0 disables; overrides THINKING_BUDGET)')
+    parser.add_argument('--image-concurrency', type=int, default=None,
+                        help='exported active image request slots in 1..4 (overrides IMAGE_CONCURRENCY)')
+    parser.add_argument('--autotune-effort', choices=AUTOTUNE_EFFORTS, default=None,
+                        help='Ignition kernel search effort: off, default, or audit (overrides AUTOTUNE_EFFORT)')
+    parser.add_argument('--steering-sidecar', default=None,
+                        help='path to a Flare Schema-v2 steering sidecar safetensors (overrides STEERING_SIDECAR)')
+    parser.add_argument('--mtp-overlay', default=None,
+                        help='path to a Mistral 5 LocalSpark MTP overlay safetensors (overrides MTP_OVERLAY)')
+    parser.add_argument('--mtp-local-window', type=int, default=None,
+                        help='LocalSpark sliding BF16 MTP window in 16..65536, 0 disables (overrides MTP_LOCAL_WINDOW)')
     args = parser.parse_args()
     home = Path(os.getenv('XDG_STATE_HOME') or Path.home() / '.local/state')
     state = Path(os.getenv('STATE_DIR', home / 'nemochonk-nano-hyperflare'))
@@ -281,7 +330,10 @@ Compare: python3.12 tools/bench.py --case retrieval --label gdp-fast''')
         if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700 or not state.is_dir():
             raise ValueError('STATE_DIR must be a private directory you own (chmod 700)')
     if args.action == 'stop':
-        if args.plan or args.dry_run or args.greedy or args.thinking_budget is not None:
+        if (args.plan or args.dry_run or args.greedy or args.thinking_budget is not None
+                or args.image_concurrency is not None or args.autotune_effort is not None
+                or args.steering_sidecar is not None or args.mtp_overlay is not None
+                or args.mtp_local_window is not None):
             parser.error('stop takes no planning options')
         return stop(state)
     if args.profile not in PROFILES:
@@ -298,11 +350,41 @@ Compare: python3.12 tools/bench.py --case retrieval --label gdp-fast''')
     thinking = resolve_thinking_budget(args.thinking_budget)
     if thinking:
         print(f'Server thinking_token_budget = {thinking} tokens.', flush=True)
+    image_conc = resolve_image_concurrency(args.image_concurrency)
+    autotune = resolve_autotune_effort(args.autotune_effort)
+    local_window = resolve_mtp_local_window(args.mtp_local_window)
+    sidecar_raw = args.steering_sidecar if args.steering_sidecar is not None else os.getenv('STEERING_SIDECAR')
+    overlay_raw = args.mtp_overlay if args.mtp_overlay is not None else os.getenv('MTP_OVERLAY')
+    selected = PROFILES[args.profile]
+    if (overlay_raw or local_window) and selected.drafts < 1:
+        raise ValueError('--mtp-overlay and --mtp-local-window require a speculative profile (drafts >= 1)')
+
+    extra_flags = []
+    content_digests = []
+    verified_inputs = []
+    if sidecar_raw is not None:
+        sidecar_path = resolve_user_path(sidecar_raw, '--steering-sidecar / STEERING_SIDECAR')
+        sidecar_info = validate_sidecar(sidecar_path)
+        extra_flags.extend(['--steering-sidecar', str(sidecar_path)])
+        content_digests.append(f"steering:{sidecar_info['sha256']}".encode())
+        verified_inputs.append((validate_sidecar, sidecar_path, sidecar_info['sha256']))
+    if overlay_raw is not None:
+        overlay_path = resolve_user_path(overlay_raw, '--mtp-overlay / MTP_OVERLAY')
+        overlay_info = validate_overlay(overlay_path)
+        extra_flags.extend(['--mtp-overlay', str(overlay_path)])
+        content_digests.append(f"mtp_overlay:{overlay_info['sha256']}".encode())
+        verified_inputs.append((validate_overlay, overlay_path, overlay_info['sha256']))
+    if local_window:
+        extra_flags.extend(['--mtp-local-window', str(local_window)])
+
     config = configuration(state, thinking_budget=args.thinking_budget)
-    flags = ['export', 'nemochonk-heretic', '--config', str(state / 'config.toml'), *export.flags()]
+    flags = ['export', 'nemochonk-heretic', '--config', str(state / 'config.toml'),
+             *export.flags(image_concurrency=image_conc, autotune_effort=autotune), *extra_flags]
     digest = hashlib.sha256(json.dumps([stack.BUILD_ID, stack.MODEL, flags], sort_keys=True).encode())
     digest.update((stack.ROOT / 'tools/export.py').read_bytes())
     digest.update(patch_digest(greedy=args.greedy, gb10=export.gb10))
+    for blob in content_digests:
+        digest.update(blob)
     if args.greedy:
         print('Greedy sampling: separate top-k 1 core. The normal sampled core is unchanged.', flush=True)
     marker = state / f'core-{digest.hexdigest()[:24]}'
@@ -336,6 +418,9 @@ Compare: python3.12 tools/bench.py --case retrieval --label gdp-fast''')
                 probe.bind(('127.0.0.1', port))
         write_atomic(state / 'config.toml', config)
         if args.plan or not marker.is_file():
+            for validator, ext_path, exp_sha in verified_inputs:
+                if validator(ext_path)['sha256'] != exp_sha:
+                    raise ValueError(f'Input artifact changed concurrently before export: {ext_path}')
             prepare(state, build, marker, flags, args.plan, lock, greedy=args.greedy, gb10=export.gb10)
         if args.plan:
             return

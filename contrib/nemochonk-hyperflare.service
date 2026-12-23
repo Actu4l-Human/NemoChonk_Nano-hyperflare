@@ -1,0 +1,34 @@
+# User systemd unit for serving a pre-prepared, locally trusted NemoChonk Nano Heretic core.
+#
+# First run ./scripts/prepare.sh and one interactive ./start.sh session in a terminal
+# so your local publisher key and model license acceptance are recorded in $STATE_DIR/trust.toml.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp contrib/nemochonk-hyperflare.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now nemochonk-hyperflare.service
+#
+# Readiness check:
+#   curl -fsS http://127.0.0.1:8888/health
+
+[Unit]
+Description=NemoChonk Nano Heretic on NVIDIA Hyperflare (loopback 127.0.0.1)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/nemochonk_nano-hyperflare
+Environment=PREPARE=0
+Environment=HF_HUB_OFFLINE=1
+ExecStart=%h/nemochonk_nano-hyperflare/start.sh
+ExecStop=%h/nemochonk_nano-hyperflare/stop.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=35
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

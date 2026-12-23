@@ -14,15 +14,19 @@ The repository contains zero third-party runtime dependencies for its launcher a
   - `model.json` — pinned Hugging Face repository, revision, exact byte sizes, and SHA-256 digests for all 9 checkpoint files (~63.3 GB).
   - `sources.json` — pinned Git commits for `engine` (`NVIDIA/hyperflare-inference`), `recipes` (`local-inference-lab/hyperflare-recipes`), and `uv` ARM64 tarball URL + SHA-256.
   - `pyproject.toml`, `uv.lock` — locked Python 3.12 `linux`/`aarch64` environment definitions (`exporter` full sync vs `planner` `--only-group plan`).
-  - `eval.txt` — external evaluation dependencies (`duckdb==1.4.3`, `pillow==12.1.1`) used only by `tools/qualify.py` MMLU/vision suites.
+  - `eval.txt` — external evaluation dependencies (`duckdb==1.4.3`, `pillow==13.0.0`) used only by `tools/qualify.py` MMLU/vision suites.
+- `.github/workflows/ci.yml` — Ubuntu Python 3.12 CPU CI (`py_compile`, `unittest`, and all normal/greedy `--dry-run` previews).
+- `contrib/nemochonk-hyperflare.service` — hardened `systemd --user` loopback service unit (`PREPARE=0`, `HF_HUB_OFFLINE=1`).
 - `tools/`
   - `launch.py` — `.env` parser, `STATE_DIR` ownership/mode (`0700`) and `flock` enforcement, `PROFILES` registry (`control`, `native`, `short`, `draft`, `deep`, `draft-fixed`, `gdp`, `gdp-deep`, `gdp-fixed`, `gdp-aware`, `gdp-sm121`, `gdp-fast`), core digest calculation, `aware` Rust binary patching, `os.execve` server handoff, and `pidfd`-verified `stop`.
   - `stack.py` — `BUILD_ID` hash, Linux `aarch64` + Python 3.12 + GB10 (`12.1`) + CUDA 13.x/CUPTI validation, pinned git fetches, `uv` verification, and `cargo build --release --locked`.
   - `export.py` — Hugging Face snapshot verification (file size, SHA-256, `Mistral5Config` tensor index/header checks, GB10 unified-memory `Host.discover()` free-DRAM adjustment) and Ignition `plan`/`export`.
   - `recipe_patches.py` — exact single-match string transforms applied only in temporary copies of `hyperflare_recipes` for `--greedy` (`top_k=1`) and GB10 SM121 (`gb10=True`) profiles.
   - `bench.py`, `bench_load.py`, `bench_prefix.py` — serial, 1/2/4-client closed-loop, and shared-system-prompt prefix reuse benchmarks against `127.0.0.1:<PORT>` with strict timing, usage, cache-counter, and draft-acceptance checks.
-  - `qualify.py`, `mmlu_cases.py`, `quality_cases.py`, `vision_cases.py`, `retrieval.py`, `workloads.py` — offline-data preparation (`photos`) and scoring suites (`quality`, `mmlu`, `text`, `vision`, `context`).
-- `tests/` — CPU-only `unittest` modules (`test_workflow.py`, `test_recipe_patches.py`, `test_bench_prefix.py`, `test_mmlu_splits.py`, `test_quality_cases.py`, `test_vision_cases.py`, `test_retrieval.py`).
+  - `reasoning_policy.py` — proportional per-request `thinking_token_budget` helper, `finish_reason="length"` retry policy, and `127.0.0.1` HTTP gateway.
+  - `steering.py`, `distill_mtp.py` — Flare Schema-v2 `--steering-sidecar` builder/validator/extractor and Heretic `LocalSpark` `--mtp-overlay` (`+ GlobalKVTap`) validator/distiller.
+  - `qualify.py`, `mmlu_cases.py`, `quality_cases.py`, `vision_cases.py`, `retrieval.py`, `workloads.py` — offline-data preparation (`photos`), hybrid/staged-prefix retrieval, and scoring suites (`quality`, `mmlu`, `text`, `vision`, `context`).
+- `tests/` — CPU-only `unittest` modules (`test_workflow.py`, `test_recipe_patches.py`, `test_bench_prefix.py`, `test_mmlu_splits.py`, `test_quality_cases.py`, `test_vision_cases.py`, `test_retrieval.py`, `test_reasoning_policy.py`, `test_steering.py`, `test_distill_mtp.py`).
 
 ## Hardware & Environment Assumptions
 

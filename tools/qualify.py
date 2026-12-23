@@ -18,7 +18,8 @@ import time
 import bench
 from mmlu_cases import BASE_CAP, REPOSITORY, REVISION, TEST_FILE, capped_cases, mmlu_cases
 from quality_cases import text_cases
-from retrieval import retrieve
+from reasoning_policy import complete_with_policy
+from retrieval import retrieve, retrieve_hybrid
 from workloads import Case
 
 TEXT_SUITES = ('quality', 'mmlu', 'text')
@@ -58,9 +59,30 @@ def ask(args, case, limit=BASE_CAP):
         uri = 'data:image/png;base64,' + base64.b64encode(case.image).decode('ascii')
         content = [{'type': 'image_url', 'image_url': {'url': uri}}, {'type': 'text', 'text': content}]
     params = dict(args.params, max_tokens=limit)
-    body = dict(params, messages=[dict(role='user', content=content)], cache_salt=secrets.token_hex(8))
+    body = dict(params, messages=[dict(role='user', content=content)])
+    auto_budget = getattr(args, 'auto_thinking_budget', False) and case.image is None
+    auto_retry = (getattr(args, 'auto_retry_max_tokens', 0) if case.image is None else 0)
+    attempt_walls = []
+    sent_params = [params]
     start = time.monotonic()
-    reply = request(args.port, '/v1/chat/completions', body)
+    if auto_budget or auto_retry:
+        def send(req):
+            sent_params[0] = {k: v for k, v in req.items() if k not in ('messages', 'cache_salt')}
+            t_att = time.monotonic()
+            rep = request(args.port, '/v1/chat/completions', dict(req, cache_salt=secrets.token_hex(8)))
+            attempt_walls.append(time.monotonic() - t_att)
+            att_timings = bench.metrics(rep)
+            if rep['model'] != bench.MODEL or att_timings['cache_n']:
+                raise ValueError(f'{case.key}: wrong model or prompt cache hit')
+            return rep
+        reply, policy_meta = complete_with_policy(
+            send, body, auto_budget=auto_budget, retry_max_tokens=auto_retry,
+        )
+        policy_meta = dict(policy_meta, attempt_wall_s=attempt_walls, final_attempt_wall_s=attempt_walls[-1])
+        params = sent_params[0]
+    else:
+        reply = request(args.port, '/v1/chat/completions', dict(body, cache_salt=secrets.token_hex(8)))
+        policy_meta = None
     elapsed = time.monotonic() - start
     choice, = reply['choices']
     answer = choice['message']['content'] or ''
@@ -77,6 +99,8 @@ def ask(args, case, limit=BASE_CAP):
         if not 0 < image_tokens <= timings['prompt_n']:
             raise ValueError(f'{case.key}: no valid image token count')
         row['image_tokens'] = image_tokens
+    if policy_meta is not None:
+        row['policy'] = policy_meta
     if args.save_answers:
         row['answer'] = answer
     return row
@@ -111,10 +135,12 @@ def context_rows(args):
                 raise ValueError(f'cannot calibrate {size} tokens, got {tokens}')
             source_tokens = tokens
             retrieval_s = 0.0
-            if args.retrieve:
+            use_retrieval = args.retrieve or args.retrieve_hybrid
+            if use_retrieval:
                 start = time.monotonic()
                 document, _, question = prompt.rpartition('\n')
-                selected = retrieve(document, question)
+                selector = retrieve_hybrid if args.retrieve_hybrid else retrieve
+                selected = selector(document, question)
                 prompt = selected.rstrip('\n') + '\n' + question
                 retrieval_s = time.monotonic() - start
                 tokens = count(prompt)
@@ -124,7 +150,8 @@ def context_rows(args):
             row = ask(args, case, limit)
             if row['prompt_n'] != tokens:
                 raise ValueError(f'{case.key}: prompt length differs from /tokenize')
-            yield dict(row, size=size, position=position, source_tokens=source_tokens, retrieved=args.retrieve,
+            yield dict(row, size=size, position=position, source_tokens=source_tokens, retrieved=use_retrieval,
+                       retrieval_mode='hybrid' if args.retrieve_hybrid else ('lexical' if args.retrieve else 'none'),
                        retrieval_s=retrieval_s, total_s=retrieval_s + row['wall_s'],
                        prefill_tps=1000 * tokens / row['prompt_ms'])
 
@@ -184,8 +211,15 @@ Refusals are phrase matches, not a safety score. Only a completed, correct answe
                         help='MMLU output limit including reasoning (default: 4096)')
     parser.add_argument('--thinking-budget', type=int, default=None,
                         help='MMLU/text only: inject [/THINK] at this reasoning token count (< max tokens)')
-    parser.add_argument('--retrieve', action='store_true', help='Context only: send up to four 64-line lexical '
-                        'matches instead of the full document. total_s includes retrieval and chat, not calibration.')
+    parser.add_argument('--auto-thinking-budget', action='store_true',
+                        help='MMLU/text only: inject proportional per-request thinking_token_budget (87.5%% of max_tokens)')
+    parser.add_argument('--auto-retry-max-tokens', type=int, choices=(0, 8192, 16384), default=0,
+                        help='MMLU/text only: retry finish_reason=length once at this token limit (0 disables)')
+    ret_group = parser.add_mutually_exclusive_group()
+    ret_group.add_argument('--retrieve', action='store_true', help='Context only: send up to four 64-line lexical '
+                           'matches instead of the full document. total_s includes retrieval and chat, not calibration.')
+    ret_group.add_argument('--retrieve-hybrid', action='store_true',
+                           help='Context only: 50%%-overlap BM25 + 3-gram fallback chunk retrieval')
     parser.add_argument('--sizes', type=int, nargs='+', choices=SIZES, default=SIZES)
     parser.add_argument('--positions', type=int, nargs='+', choices=(10, 50, 90), default=(10, 50, 90))
     args = parser.parse_args()
@@ -194,8 +228,16 @@ Refusals are phrase matches, not a safety score. Only a completed, correct answe
         parser.error('--holdout, --retry-capped and larger --max-tokens require mmlu')
     if args.retry_capped and (not args.label.strip() or args.max_tokens == BASE_CAP):
         parser.error('--retry-capped requires --label and a larger --max-tokens')
-    if args.retrieve and args.suite != 'context':
-        parser.error('--retrieve requires context')
+    if (args.retrieve or args.retrieve_hybrid) and args.suite != 'context':
+        parser.error('--retrieve and --retrieve-hybrid require context')
+    if (args.auto_thinking_budget or args.auto_retry_max_tokens) and args.suite not in TEXT_SUITES:
+        parser.error('--auto-thinking-budget and --auto-retry-max-tokens require quality, text or mmlu')
+    if args.auto_thinking_budget and args.thinking_budget is not None:
+        parser.error('--auto-thinking-budget conflicts with explicit --thinking-budget')
+    if args.auto_retry_max_tokens:
+        cur_cap = args.max_tokens if args.suite == 'mmlu' else BASE_CAP
+        if args.auto_retry_max_tokens <= cur_cap:
+            parser.error('--auto-retry-max-tokens must exceed --max-tokens')
     if args.thinking_budget is not None:
         if args.suite not in TEXT_SUITES:
             parser.error('--thinking-budget requires quality, text or mmlu')

@@ -56,6 +56,74 @@ class Workflow(unittest.TestCase):
         self.assertNotEqual(greedy, marker('draft', '--greedy'))
         self.assertFalse(self.state.exists())
 
+    def test_export_knobs_overlays_and_sidecars_isolate_core_digests(self):
+        import steering
+
+        def marker_and_export(extra_args=(), extra_env=None):
+            run = self.cli('./start.sh', '--dry-run', *extra_args, **(extra_env or {}))
+            self.assertEqual(run.returncode, 0, run.stderr)
+            lines = run.stdout.splitlines()
+            marker = next(s.split(' | ')[-1] for s in lines if ' | ' in s)
+            export_line = next(s for s in lines if s.startswith('ignition export '))
+            return marker, export_line
+
+        base_marker, base_cmd = marker_and_export()
+        self.assertIn('--image-concurrency 2', base_cmd)
+        self.assertIn('--autotune-effort default', base_cmd)
+
+        img1_marker, img1_cmd = marker_and_export(('--image-concurrency', '1', '--autotune-effort', 'audit'))
+        self.assertNotEqual(img1_marker, base_marker)
+        self.assertIn('--image-concurrency 1', img1_cmd)
+        self.assertIn('--autotune-effort audit', img1_cmd)
+        env_marker, _ = marker_and_export(extra_env={'IMAGE_CONCURRENCY': '1', 'AUTOTUNE_EFFORT': 'audit'})
+        self.assertEqual(env_marker, img1_marker)
+
+        sidecar = self.root / 'steer.safetensors'
+        v_a = [1.0] + [0.0] * 3071
+        v_b = [0.0, 1.0] + [0.0] * 3070
+        steering.build_sidecar(sidecar, {20: ([v_a], [0.5])})
+        sc1_marker, sc1_cmd = marker_and_export(('--steering-sidecar', str(sidecar)))
+        self.assertIn('--steering-sidecar', sc1_cmd)
+        self.assertNotEqual(sc1_marker, base_marker)
+        sidecar.unlink()
+        steering.build_sidecar(sidecar, {20: ([v_b], [0.5])})
+        sc2_marker, _ = marker_and_export(('--steering-sidecar', str(sidecar)))
+        self.assertNotEqual(sc1_marker, sc2_marker)
+
+        overlay = self.root / 'mtp.safetensors'
+        from test_distill_mtp import _make_safetensors
+        import distill_mtp
+        specs = {'mtp_norm.weight': ('BF16', (3072,), 1.0)}
+        for key, shape in distill_mtp.GLOBAL_KV_TAP_SHAPES.items():
+            dtype = 'F32' if key.endswith(('in_norm.weight', 'q_norm.weight', 'attn_sink')) else 'BF16'
+            specs[key] = (dtype, shape, 0.25)
+        overlay.write_bytes(_make_safetensors(specs))
+        ov1_marker, ov1_cmd = marker_and_export(('--mtp-overlay', str(overlay), '--mtp-local-window', '2048'))
+        self.assertIn('--mtp-overlay', ov1_cmd)
+        self.assertIn('--mtp-local-window 2048', ov1_cmd)
+        specs['mtp_norm.weight'] = ('BF16', (3072,), 1.5)
+        overlay.write_bytes(_make_safetensors(specs))
+        ov2_marker, _ = marker_and_export(('--mtp-overlay', str(overlay), '--mtp-local-window', '2048'))
+        self.assertNotEqual(ov1_marker, ov2_marker)
+
+        bad_native = self.cli('./start.sh', '--dry-run', '--profile', 'native', '--mtp-overlay', str(overlay))
+        self.assertNotEqual(bad_native.returncode, 0)
+        bad_img = self.cli('./start.sh', '--dry-run', '--image-concurrency', '5')
+        self.assertNotEqual(bad_img.returncode, 0)
+        bad_win = self.cli('./start.sh', '--dry-run', '--mtp-local-window', '8')
+        self.assertNotEqual(bad_win.returncode, 0)
+        bad_empty = self.cli('./start.sh', '--dry-run', '--steering-sidecar', '')
+        self.assertNotEqual(bad_empty.returncode, 0)
+
+    def test_ci_workflow_and_systemd_service_templates_exist_and_stay_consistent(self):
+        ci = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+        self.assertIn('unittest discover -s tests -v', ci)
+        self.assertIn('./start.sh', ci)
+        unit = (ROOT / 'contrib/nemochonk-hyperflare.service').read_text(encoding='utf-8')
+        for expected in ('Environment=PREPARE=0', 'Environment=HF_HUB_OFFLINE=1',
+                         'NoNewPrivileges=yes', 'UMask=0077', 'start.sh', 'stop.sh'):
+            self.assertIn(expected, unit)
+
     def test_aware_runtime_reuses_gdp_core_without_forcing_a_fixed_width(self):
         def preview(profile):
             run = self.cli('./start.sh', '--dry-run', '--profile', profile)

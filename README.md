@@ -77,6 +77,8 @@ Select a profile via `--profile <name>` on `./start.sh` / `./scripts/prepare.sh`
 
 - **Diagnostic greedy core:** Passing `--greedy` to `./start.sh` or `./scripts/prepare.sh` exports a separate `top_k=1` core via an isolated temporary recipe overlay without modifying the normal sampled core.
 - **Server-wide thinking budget:** Passing `--thinking-budget N` (`0..32768`, overriding `THINKING_BUDGET`) to `./start.sh` configures `thinking_token_budget` in `config.toml` so reasoning traces exceeding `N` tokens force `[/THINK]` and leave headroom for the final answer within `max_tokens`.
+- **Vision slots & kernel search effort:** `--image-concurrency N` (`1..4`, overriding `IMAGE_CONCURRENCY`) controls active Pixtral vision slots in the exported core; `--autotune-effort {off,default,audit}` (overriding `AUTOTUNE_EFFORT`) selects Ignition's kernel search effort.
+- **LocalSpark MTP overlays & Schema-v2 steering sidecars:** `--mtp-overlay PATH` (optional `--mtp-local-window W` in `16..65536`) and `--steering-sidecar PATH` validate and hash external safetensors digests directly into the core marker. The bundled generators (`tools/distill_mtp.py distill`, `tools/steering.py extract`) are experimental approximations; on GB10 neither produced an overlay or sidecar worth enabling by default.
 
 ## Configuration (`.env`)
 
@@ -86,12 +88,17 @@ Select a profile via `--profile <name>` on `./start.sh` / `./scripts/prepare.sh`
 |---|---|---|
 | `FLARE_PROFILE` | `gdp-fast` | Any profile in the table above (`draft` keeps original unquantized target weights; `control` is stock reference) |
 | `PORT` | `8888` | `1..65535` (binds strictly to `127.0.0.1` with `--no-advertise`) |
-| `PARALLEL` | `4` | `1..4` (`--max-concurrency`; image concurrency is fixed at `1`) |
+| `PARALLEL` | `4` | `1..4` (`--max-concurrency`) |
+| `IMAGE_CONCURRENCY` | `2` | `1..4` active Pixtral vision slots exported into the core (`--image-concurrency`); `2` measured +21% median paired image throughput over `1` on GB10 for +0.09 GiB fixed memory |
+| `AUTOTUNE_EFFORT` | `default` | `off`, `default`, or `audit` (`--autotune-effort`) |
 | `CONTEXT` | `1048576` | `4096..4194304` shared KV cache tokens (`--kv-cache-limit`); per-request model max is `1,048,576` (256K recommended ceiling for unassisted exact needle retrieval) |
 | `PREFIX_CACHE_GIB` | `0` | `0..8` GiB optional host prefix spillover cache (`--prefix-cache-memory`; `0` uses in-pool GPU continuation snapshot slots) |
 | `PREFIX_WORK_PERCENT` | `25` | `0..100` (`scheduler_checkpoint_extra_work_fraction = N / 100`; `25` snapshots shared system prompts across 4096-token prefill chunks) |
 | `SCHEDULER_POLICY` | `balanced` | `balanced`, `interactive`, or `throughput` |
 | `THINKING_BUDGET` | `0` | `0..32768` (`0` disables; `>0` sets `thinking_token_budget` in `config.toml`, e.g. `3584` under `4096` `max_tokens`) |
+| `MTP_OVERLAY` | *(unset)* | Optional path to a validated Mistral 5 LocalSpark `--mtp-overlay` `.safetensors` |
+| `MTP_LOCAL_WINDOW` | `0` | `0` (disabled) or `16..65536` sliding BF16 MTP ring-buffer window (`--mtp-local-window`) |
+| `STEERING_SIDECAR` | *(unset)* | Optional path to a validated Flare Schema-v2 `--steering-sidecar` `.safetensors` (scaled per request via `core_parameters.steering_scale` in `0..1`) |
 | `PREPARE` | `1` | `1` auto-prepares missing core/runtime; `0` requires an existing prepared core |
 | `HF_HUB_OFFLINE` | `0` | `0` or `1`; `1` forbids setup and Hugging Face downloads |
 | `STATE_DIR` | `$XDG_STATE_HOME/nemochonk-nano-hyperflare` or `~/.local/state/nemochonk-nano-hyperflare` | Absolute non-symlink directory owned by current user with mode `0700` (must be dedicated/empty on first run; holds local development signing key, trust store, build cache, and exported cores) |
@@ -146,9 +153,19 @@ python3.12 tools/qualify.py mmlu --label gdp-fast --holdout --max-tokens 16384 -
 # Retry only length-truncated rows from a 4096-token MMLU baseline with matching label, workers, and seed
 python3.12 tools/qualify.py mmlu --label gdp-fast --retry-capped .work/quality.jsonl --max-tokens 8192 --receipt .work/mmlu-retry.jsonl
 
-# Long-context needle retrieval up to ~1.04M tokens (optional --retrieve for 4x64-line lexical retrieval)
-python3.12 tools/qualify.py context --sizes 524288 --positions 50 --retrieve --receipt .work/context-512k.jsonl
+# Proportional per-request thinking budget (87.5% of max_tokens) + automatic 16K retry on finish_reason=length
+python3.12 tools/qualify.py mmlu --label gdp-fast --holdout --auto-thinking-budget --auto-retry-max-tokens 16384 --receipt .work/mmlu-policy.jsonl
+
+# Optional loopback HTTP gateway injecting proportional thinking_token_budget and retrying length truncations
+python3.12 tools/reasoning_policy.py --upstream-port 8888 --port 8889 --retry-max-tokens 16384
+
+# Long-context needle retrieval up to ~1.04M tokens (--retrieve lexical or --retrieve-hybrid 50%-overlap BM25 + 3-gram)
+python3.12 tools/qualify.py context --sizes 524288 --positions 50 --retrieve-hybrid --receipt .work/context-512k.jsonl
 ```
+
+## Systemd User Service (`contrib/`)
+
+After preparing a core and completing one interactive `./start.sh` launch so `$STATE_DIR/trust.toml` records your local publisher key, you can run the loopback server under `systemd --user` via [`contrib/nemochonk-hyperflare.service`](contrib/nemochonk-hyperflare.service) (`PREPARE=0`, `HF_HUB_OFFLINE=1`, `UMask=0077`, `NoNewPrivileges=yes`).
 
 ## Running Unit Tests
 
@@ -163,6 +180,8 @@ python3.12 -m unittest discover -s tests -v
 ```text
 .
 ├── .env.example                 # Literal KEY=value configuration template
+├── .github/workflows/ci.yml     # Ubuntu Python 3.12 CPU unit tests & dry-run launch checks
+├── contrib/                     # Hardened systemd --user loopback service unit template
 ├── start.sh                     # Wrapper: python3.12 -EBs tools/launch.py start "$@"
 ├── stop.sh                      # Wrapper: python3.12 -EBs tools/launch.py stop "$@"
 ├── scripts/
@@ -181,11 +200,14 @@ python3.12 -m unittest discover -s tests -v
 │   ├── bench.py                 # Serial chat benchmark and native timing/usage/draft validation
 │   ├── bench_load.py            # 1/2/4-client closed-loop throughput benchmark
 │   ├── bench_prefix.py          # Serial and concurrent shared-system-prompt prefix reuse benchmark
+│   ├── reasoning_policy.py      # Proportional thinking_token_budget + length-retry helper & 127.0.0.1 proxy
+│   ├── steering.py              # Flare Schema-v2 steering sidecar builder, validator, and GPU extractor
+│   ├── distill_mtp.py           # Heretic LocalSpark --mtp-overlay (+ GlobalKVTap) validator and GPU distiller
 │   ├── qualify.py               # Scoring harness for quality, mmlu, text, vision, and context suites
 │   ├── mmlu_cases.py            # Category-balanced MMLU-Pro loader, SHA-256 check, and capped-retry filter
 │   ├── quality_cases.py         # 35 deterministic text reasoning/code/instruction checks
 │   ├── vision_cases.py          # Synthetic PNG probes (OCR, charts, shapes) + verified CC0/public photos
-│   ├── retrieval.py             # Lexical BM25-style 64-line chunk selector for context --retrieve
+│   ├── retrieval.py             # Lexical, 50%-overlap BM25 + 3-gram hybrid, and shared-prefix staging selector
 │   └── workloads.py             # Shared Case dataclass
 └── tests/                       # CPU-only unittest suite (test_*.py)
 ```
