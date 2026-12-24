@@ -203,32 +203,15 @@ GB10_PATCHES: tuple[tuple[str, str, str], ...] = (
         '            local_vocab = _lm_head_out_features(lm_head)\n'
         '            logits_dtype = torch.float32 if config.unemb_logits_in_fp32 else torch.bfloat16\n'
         '            self.logits = torch.zeros((rows, local_vocab), dtype=logits_dtype, device=device)\n'
-        '            from hyperflare_recipes.components.bf12_csr import (\n'
-        '                BF12CSRProjection,\n'
-        '                is_bf12_csr_weight,\n'
-        '            )\n'
-        '\n'
         '            if isinstance(lm_head, torch.Tensor):\n'
-        '                self.lm_head_proj: (\n'
-        '                    UnquantizedProjection\n'
-        '                    | BF12CSRProjection\n'
-        '                    | QuantizedProjection\n'
-        '                    | WidenedQuantizedProjection\n'
-        '                    | None\n'
-        '                ) = UnquantizedProjection(\n'
-        '                    self.output_hidden,\n'
-        '                    lm_head,\n'
-        '                    self.logits,\n'
-        '                    session=session,\n'
-        '                    name=f"{name}.lm_head",\n'
-        '                )\n'
-        '            elif is_bf12_csr_weight(lm_head):\n'
-        '                self.lm_head_proj = BF12CSRProjection(\n'
-        '                    self.output_hidden,\n'
-        '                    lm_head,\n'
-        '                    self.logits,\n'
-        '                    session=session,\n'
-        '                    name=f"{name}.lm_head",\n'
+        '                self.lm_head_proj: UnquantizedProjection | QuantizedProjection | WidenedQuantizedProjection | None = (\n'
+        '                    UnquantizedProjection(\n'
+        '                        self.output_hidden,\n'
+        '                        lm_head,\n'
+        '                        self.logits,\n'
+        '                        session=session,\n'
+        '                        name=f"{name}.lm_head",\n'
+        '                    )\n'
         '                )\n'
         '            elif logits_dtype == torch.float32:\n'
         '                self.logits_rounded = torch.zeros((rows, local_vocab), dtype=torch.bfloat16, device=device)\n'
@@ -264,32 +247,15 @@ GB10_PATCHES: tuple[tuple[str, str, str], ...] = (
         '            proj_out = self.logits if local_vocab == full_vocab else self.logits[:, :local_vocab]\n'
         '            if local_vocab < full_vocab:\n'
         '                self.logits_shortlist = local_vocab\n'
-        '            from hyperflare_recipes.components.bf12_csr import (\n'
-        '                BF12CSRProjection,\n'
-        '                is_bf12_csr_weight,\n'
-        '            )\n'
-        '\n'
         '            if isinstance(lm_head, torch.Tensor):\n'
-        '                self.lm_head_proj: (\n'
-        '                    UnquantizedProjection\n'
-        '                    | BF12CSRProjection\n'
-        '                    | QuantizedProjection\n'
-        '                    | WidenedQuantizedProjection\n'
-        '                    | None\n'
-        '                ) = UnquantizedProjection(\n'
-        '                    self.output_hidden,\n'
-        '                    lm_head,\n'
-        '                    proj_out,\n'
-        '                    session=session,\n'
-        '                    name=f"{name}.lm_head",\n'
-        '                )\n'
-        '            elif is_bf12_csr_weight(lm_head):\n'
-        '                self.lm_head_proj = BF12CSRProjection(\n'
-        '                    self.output_hidden,\n'
-        '                    lm_head,\n'
-        '                    proj_out,\n'
-        '                    session=session,\n'
-        '                    name=f"{name}.lm_head",\n'
+        '                self.lm_head_proj: UnquantizedProjection | QuantizedProjection | WidenedQuantizedProjection | None = (\n'
+        '                    UnquantizedProjection(\n'
+        '                        self.output_hidden,\n'
+        '                        lm_head,\n'
+        '                        proj_out,\n'
+        '                        session=session,\n'
+        '                        name=f"{name}.lm_head",\n'
+        '                    )\n'
         '                )\n'
         '            elif logits_dtype == torch.float32:\n'
         '                self.logits_rounded = torch.zeros((rows, local_vocab), dtype=torch.bfloat16, device=device)\n'
@@ -326,14 +292,14 @@ GB10_PATCHES: tuple[tuple[str, str, str], ...] = (
     (
         'recipes/mistral5/weights.py',
         '    norm: torch.Tensor\n'
-        '    lm_head: torch.Tensor | object\n'
+        '    lm_head: torch.Tensor\n'
         '    blocks: tuple[BlockWeights, ...]\n'
         '    mtp: MTPWeights | None\n'
         '    allocated_bytes: int\n'
         '    steering: SteeringSidecarV2 | None = None\n'
         '    mapped_host_bytes: int = 0',
         '    norm: torch.Tensor\n'
-        '    lm_head: torch.Tensor | object\n'
+        '    lm_head: object\n'
         '    blocks: tuple[BlockWeights, ...]\n'
         '    mtp: MTPWeights | None\n'
         '    allocated_bytes: int\n'
@@ -343,27 +309,40 @@ GB10_PATCHES: tuple[tuple[str, str, str], ...] = (
     ),
     (
         'recipes/mistral5/weights.py',
+        '        draft_head_quantization: str | None = None,\n'
         '        gdp_quantization: str | None = None,\n'
-        '        lm_head_quantization: str | None = None,\n'
-        '        steering_sidecar: str | Path | None = None,\n',
+        '        steering_sidecar: str | Path | None = None,\n'
+        '        tiered_packer: TieredExpertExtentPacker | None = None,\n'
+        '        host_allocator: HostWeightAllocator | None = None,\n'
+        '        mtp_overlay: str | Path | None = None,\n'
+        '        load_mtp_indexer: bool = True,\n'
+        '        core_storage=None,\n'
+        '        progress=None,\n'
+        '    ) -> Mistral5Weights:',
+        '        draft_head_quantization: str | None = None,\n'
         '        gdp_quantization: str | None = None,\n'
         '        lm_head_quantization: str | None = None,\n'
         '        draft_vocab_size: int | None = None,\n'
         '        sm121_full_moe: bool = False,\n'
-        '        steering_sidecar: str | Path | None = None,\n',
+        '        steering_sidecar: str | Path | None = None,\n'
+        '        tiered_packer: TieredExpertExtentPacker | None = None,\n'
+        '        host_allocator: HostWeightAllocator | None = None,\n'
+        '        mtp_overlay: str | Path | None = None,\n'
+        '        load_mtp_indexer: bool = True,\n'
+        '        core_storage=None,\n'
+        '        progress=None,\n'
+        '    ) -> Mistral5Weights:',
     ),
     (
         'recipes/mistral5/weights.py',
-        '        if lm_head_quantization not in (None, "bf12"):\n'
-        '            raise ValueError(\n'
-        '                f"lm_head_quantization must be None or \'bf12\', got {lm_head_quantization!r}"\n'
-        '            )\n'
+        '        if gdp_quantization not in (None, "mxfp8"):\n'
+        '            raise ValueError(f"gdp_quantization must be None or \'mxfp8\', got {gdp_quantization!r}")\n'
         '        load_mtp = bool(include_mtp and manifest.config.mtp is not None)',
-        '        if lm_head_quantization not in (None, "bf12", "mxfp8", "nvfp4"):\n'
-        '            raise ValueError(\n'
-        '                f"lm_head_quantization must be None, \'bf12\', \'mxfp8\', or \'nvfp4\', got {lm_head_quantization!r}"\n'
-        '            )\n'
+        '        if gdp_quantization not in (None, "mxfp8"):\n'
+        '            raise ValueError(f"gdp_quantization must be None or \'mxfp8\', got {gdp_quantization!r}")\n'
         '        load_mtp = bool(include_mtp and manifest.config.mtp is not None)\n'
+        '        if lm_head_quantization not in (None, "mxfp8", "nvfp4"):\n'
+        '            raise ValueError(f"lm_head_quantization must be None, \'mxfp8\', or \'nvfp4\', got {lm_head_quantization!r}")\n'
         '        if draft_vocab_size is not None:\n'
         '            if shard.world_size != 1 or draft_head_quantization is None:\n'
         '                raise ValueError("draft_vocab_size requires TP=1 and quantized draft_head_quantization")\n'
@@ -372,57 +351,48 @@ GB10_PATCHES: tuple[tuple[str, str, str], ...] = (
     ),
     (
         'recipes/mistral5/weights.py',
-        '                else:\n'
-        '                    lm_head = loader.load_lm_head()\n'
-        '            if lm_head_quantization == "bf12" and torch.device(device).type == "cuda":',
+        '            with transient_storage_context(core_storage):\n'
+        '                embedding = loader.load_embeddings()\n'
+        '                readout_logit, norm = loader.load_readout()\n'
+        '                lm_head = loader.load_lm_head()',
         # A temporary BF16 head must outlive the strict transient scopes until both heads are quantized.
-        '            if lm_head_quantization != "bf12":\n'
-        '                raw_lm_head = loader.load_lm_head(temporary=lm_head_quantization is not None)\n'
-        '            if lm_head_quantization == "bf12" and torch.device(device).type == "cuda":',
+        '            with transient_storage_context(core_storage):\n'
+        '                embedding = loader.load_embeddings()\n'
+        '                readout_logit, norm = loader.load_readout()\n'
+        '            raw_lm_head = loader.load_lm_head(temporary=lm_head_quantization is not None)',
     ),
     (
         'recipes/mistral5/weights.py',
-        '                            raw_lm_head,\n'
-        '                            draft_head_quantization,\n'
-        '                            norm_weight=mtp_norm,',
-        '                            raw_lm_head if draft_vocab_size is None else raw_lm_head[:draft_vocab_size],\n'
-        '                            draft_head_quantization,\n'
-        '                            norm_weight=mtp_norm,',
-    ),
-    (
-        'recipes/mistral5/weights.py',
-        '                            draft_head=(\n'
-        '                                draft_head\n'
-        '                                if draft_head is not None\n'
-        '                                else _quantize_draft_head(\n'
-        '                                    lm_head,\n'
-        '                                    draft_head_quantization,\n'
-        '                                    norm_weight=mtp.norm,\n'
-        '                                )\n'
+        '                    if draft_head_quantization is not None:\n'
+        '                        mtp = replace(\n'
+        '                            mtp,\n'
+        '                            draft_head=_quantize_draft_head(\n'
+        '                                lm_head,\n'
+        '                                draft_head_quantization,\n'
+        '                                norm_weight=mtp.norm,\n'
         '                            ),\n'
         '                        )\n'
         '            else:\n'
         '                mtp = None',
-        '                            draft_head=(\n'
-        '                                draft_head\n'
-        '                                if draft_head is not None\n'
-        '                                else _quantize_draft_head(\n'
-        '                                    raw_lm_head if draft_vocab_size is None else raw_lm_head[:draft_vocab_size],\n'
-        '                                    draft_head_quantization,\n'
-        '                                    norm_weight=mtp.norm,\n'
-        '                                )\n'
+        '                    if draft_head_quantization is not None:\n'
+        '                        draft_src = raw_lm_head if draft_vocab_size is None else raw_lm_head[:draft_vocab_size]\n'
+        '                        mtp = replace(\n'
+        '                            mtp,\n'
+        '                            draft_head=_quantize_draft_head(\n'
+        '                                draft_src,\n'
+        '                                draft_head_quantization,\n'
+        '                                norm_weight=mtp.norm,\n'
         '                            ),\n'
         '                        )\n'
         '            else:\n'
         '                mtp = None\n'
-        '            if lm_head_quantization != "bf12":\n'
-        '                with transient_storage_context(core_storage):\n'
-        '                    lm_head = (\n'
-        '                        raw_lm_head\n'
-        '                        if lm_head_quantization is None\n'
-        '                        else _quantize_draft_head(raw_lm_head, lm_head_quantization, norm_weight=norm)\n'
-        '                    )\n'
-        '                del raw_lm_head',
+        '            with transient_storage_context(core_storage):\n'
+        '                lm_head = (\n'
+        '                    raw_lm_head\n'
+        '                    if lm_head_quantization is None\n'
+        '                    else _quantize_draft_head(raw_lm_head, lm_head_quantization, norm_weight=norm)\n'
+        '                )\n'
+        '            del raw_lm_head',
     ),
     (
         'recipes/mistral5/weights.py',
@@ -487,6 +457,16 @@ GB10_PATCHES: tuple[tuple[str, str, str], ...] = (
         'recipes/mistral5/recipe.py',
         '    localspark: LocalSparkParameters = LocalSparkParameters()',
         '    localspark: LocalSparkParameters = LocalSparkParameters()\n'
+        '    lm_head_quantization: str | None = param(\n'
+        '        None,\n'
+        '        flag="--lm-head-quantization",\n'
+        '        choices=("mxfp8", "nvfp4"),\n'
+        '        group="advanced options",\n'
+        '        scope=ParameterScope.TARGET_WEIGHT,\n'
+        '        default_label="checkpoint BF16",\n'
+        '        help="quantize target output.weight to MXFP8 (-720 MiB) or NVFP4 (-1104 MiB) with FP32 widened logits",\n'
+        '        status_label=lambda v: f"LM head {v}" if v else None,\n'
+        '    )\n'
         '    draft_vocab_size: int | None = param(\n'
         '        None,\n'
         '        flag="--draft-vocab-size",\n'
@@ -534,10 +514,10 @@ GB10_PATCHES: tuple[tuple[str, str, str], ...] = (
         '            weights_bytes += _draft_head_bytes(\n'
         '                fmt, context.world_size, hidden_size=hidden_size, vocab_size=draft_rows\n'
         '            )\n'
-        '        if self.lm_head_quantization.lm_head_quantization in ("mxfp8", "nvfp4") and context.world_size is not None:\n'
+        '        if self.lm_head_quantization is not None and context.world_size is not None:\n'
         '            bf16_lm = (_VOCAB_SIZE // context.world_size) * hidden_size * 2\n'
         '            weights_bytes -= bf16_lm - _draft_head_bytes(\n'
-        '                self.lm_head_quantization.lm_head_quantization, context.world_size, hidden_size=hidden_size\n'
+        '                self.lm_head_quantization, context.world_size, hidden_size=hidden_size\n'
         '            )',
     ),
     (
@@ -548,6 +528,10 @@ GB10_PATCHES: tuple[tuple[str, str, str], ...] = (
         '    @property\n'
         '    def gdp_quantization(self) -> str | None:\n'
         '        return self.parameters.gdp_quantization.gdp_quantization\n'
+        '\n'
+        '    @property\n'
+        '    def lm_head_quantization(self) -> str | None:\n'
+        '        return self.parameters.lm_head_quantization\n'
         '\n'
         '    @property\n'
         '    def draft_vocab_size(self) -> int | None:\n'
@@ -579,6 +563,8 @@ GB10_PATCHES: tuple[tuple[str, str, str], ...] = (
         '    if config.gdp_quantization is not None:\n'
         '        tuning_payload["gdp_quantization"] = config.gdp_quantization\n'
         '        forward_namespace["gdp_quantization"] = config.gdp_quantization\n'
+        '    if config.lm_head_quantization is not None:\n'
+        '        forward_namespace["lm_head_quantization"] = config.lm_head_quantization\n'
         '    if config.draft_vocab_size is not None:\n'
         '        forward_namespace["draft_vocab_size"] = config.draft_vocab_size\n'
         '    if config.sm121_full_moe:\n'
@@ -586,9 +572,10 @@ GB10_PATCHES: tuple[tuple[str, str, str], ...] = (
     ),
     (
         'recipes/mistral5/bootstrap.py',
+        '                draft_head_quantization=config.draft_head_quantization,\n'
         '                gdp_quantization=config.gdp_quantization,\n'
-        '                lm_head_quantization=config.lm_head_quantization,\n'
         '                steering_sidecar=config.steering_sidecar,',
+        '                draft_head_quantization=config.draft_head_quantization,\n'
         '                gdp_quantization=config.gdp_quantization,\n'
         '                lm_head_quantization=config.lm_head_quantization,\n'
         '                draft_vocab_size=config.draft_vocab_size,\n'
@@ -607,31 +594,6 @@ GB10_PATCHES: tuple[tuple[str, str, str], ...] = (
         '            allocate_logits_rounded=not isinstance(weights.lm_head, torch.Tensor),\n'
         '        )',
     ),
-    (
-        'recipes/mistral5/recipe.py',
-        '        choices=("bf12",),\n'
-        '        scope=ParameterScope.TARGET_WEIGHT,\n'
-        '        default_label="checkpoint precision",\n'
-        '        help="losslessly pack lm_head into bit-exact BF12 + CSR storage on SM120/SM121;"\n'
-        '        " saves ~380 MiB / world_size and accelerates bandwidth-bound vocabulary projection",',
-        '        choices=("bf12", "mxfp8", "nvfp4"),\n'
-        '        scope=ParameterScope.TARGET_WEIGHT,\n'
-        '        default_label="checkpoint precision",\n'
-        '        help="losslessly pack lm_head into bit-exact BF12 + CSR storage on SM120/SM121;"\n'
-        '        " saves ~380 MiB / world_size and accelerates bandwidth-bound vocabulary projection."\n'
-        '        " mxfp8 (-720 MiB) and nvfp4 (-1104 MiB) are lossy quantizations with FP32 widened logits",',
-    ),
-    (
-        'recipes/mistral5/bootstrap.py',
-        '        if self.lm_head_quantization not in (None, "bf12"):\n'
-        '            raise ValueError(\n'
-        '                f"lm_head_quantization must be None or \'bf12\', got {self.lm_head_quantization!r}"\n'
-        '            )',
-        '        if self.lm_head_quantization not in (None, "bf12", "mxfp8", "nvfp4"):\n'
-        '            raise ValueError(\n'
-        '                f"lm_head_quantization must be None, \'bf12\', \'mxfp8\', or \'nvfp4\', got {self.lm_head_quantization!r}"\n'
-        '            )',
-    ),
 )
 
 
@@ -643,8 +605,81 @@ _GDP_CHECK = ('        if gdp_quantization not in (None, "mxfp8"):\n'
               '            raise ValueError(f"gdp_quantization must be None or \'mxfp8\', got {gdp_quantization!r}")')
 _GDP_CHECK_SLIM = ('        if gdp_quantization not in (None, "mxfp8", "slim12"):\n'
                    '            raise ValueError(f"gdp_quantization must be None, \'mxfp8\' or \'slim12\', got {gdp_quantization!r}")')
-# The lm_head is not slimmed: upstream --lm-head-quantization bf12 is the lossless head path.
+# These anchor on GB10_PATCHES text (--lm-head-quantization), so slim requires gb10.
 SLIM_PATCHES: tuple[tuple[str, str, str], ...] = (
+    (
+        'components/vocabulary.py',
+        '        if isinstance(weight, torch.Tensor):\n'
+        '            if plan_override is not None:\n'
+        '                raise ValueError("vocabulary projection plan_override requires a quantized head weight")\n'
+        '            self.projection = UnquantizedProjection(source, weight, local_output,\n'
+        '                session=session, name=f"{name}.projection")',
+        '        from .slim_bf16 import SlimBF16Weight, SlimProjection\n'
+        '        if isinstance(weight, SlimBF16Weight):\n'
+        '            if plan_override is not None:\n'
+        '                raise ValueError("vocabulary projection plan_override is not supported for SlimBF16Weight")\n'
+        '            self.projection = SlimProjection(source, weight, local_output,\n'
+        '                session=session, name=f"{name}.projection")\n'
+        '        elif isinstance(weight, torch.Tensor):\n'
+        '            if plan_override is not None:\n'
+        '                raise ValueError("vocabulary projection plan_override requires a quantized head weight")\n'
+        '            self.projection = UnquantizedProjection(source, weight, local_output,\n'
+        '                session=session, name=f"{name}.projection")',
+    ),
+    (
+        'recipes/mistral5/recipe.py',
+        '        flag="--lm-head-quantization",\n'
+        '        choices=("mxfp8", "nvfp4"),',
+        '        flag="--lm-head-quantization",\n'
+        '        choices=("mxfp8", "nvfp4", "slim12"),',
+    ),
+    (
+        'recipes/mistral5/recipe.py',
+        '        help="quantize target output.weight to MXFP8 (-720 MiB) or NVFP4 (-1104 MiB) with FP32 widened logits",',
+        '        help="quantize target output.weight to MXFP8 (-720 MiB) or NVFP4 (-1104 MiB) with FP32 widened logits, "\n'
+        '        "or add a lossless slim12 copy (+1152 MiB) read by decode graphs of up to 16 rows",',
+    ),
+    (
+        'recipes/mistral5/recipe.py',
+        '        if self.lm_head_quantization is not None and context.world_size is not None:\n'
+        '            bf16_lm = ',
+        '        if self.lm_head_quantization == "slim12" and context.world_size is not None:\n'
+        '            weights_bytes += 3 * (_VOCAB_SIZE // context.world_size) * hidden_size // 4\n'
+        '        elif self.lm_head_quantization is not None and context.world_size is not None:\n'
+        '            bf16_lm = ',
+    ),
+    (
+        'recipes/mistral5/weights.py',
+        '        if lm_head_quantization not in (None, "mxfp8", "nvfp4"):\n'
+        '            raise ValueError(f"lm_head_quantization must be None, \'mxfp8\', or \'nvfp4\', got {lm_head_quantization!r}")',
+        '        if lm_head_quantization not in (None, "mxfp8", "nvfp4", "slim12"):\n'
+        '            raise ValueError(\n'
+        '                f"lm_head_quantization must be None, \'mxfp8\', \'nvfp4\' or \'slim12\', got {lm_head_quantization!r}"\n'
+        '            )',
+    ),
+    (
+        'recipes/mistral5/weights.py',
+        '            raw_lm_head = loader.load_lm_head(temporary=lm_head_quantization is not None)',
+        # slim12 keeps the BF16 head for graphs above MAX_SLIM_ROWS, so it must persist.
+        '            raw_lm_head = loader.load_lm_head(temporary=lm_head_quantization not in (None, "slim12"))',
+    ),
+    (
+        'recipes/mistral5/weights.py',
+        '                lm_head = (\n'
+        '                    raw_lm_head\n'
+        '                    if lm_head_quantization is None\n'
+        '                    else _quantize_draft_head(raw_lm_head, lm_head_quantization, norm_weight=norm)\n'
+        '                )',
+        '                if lm_head_quantization == "slim12":\n'
+        '                    from hyperflare_recipes.components.slim_bf16 import encode_slim_bf16\n'
+        '                    lm_head = encode_slim_bf16(raw_lm_head, allocate=persistent_empty)\n'
+        '                else:\n'
+        '                    lm_head = (\n'
+        '                        raw_lm_head\n'
+        '                        if lm_head_quantization is None\n'
+        '                        else _quantize_draft_head(raw_lm_head, lm_head_quantization, norm_weight=norm)\n'
+        '                    )',
+    ),
     (
         'components/linear.py',
         '    if isinstance(weight, torch.Tensor):\n'
