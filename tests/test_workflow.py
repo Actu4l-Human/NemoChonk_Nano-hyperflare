@@ -143,6 +143,14 @@ class Workflow(unittest.TestCase):
         for expected in ('Environment=PREPARE=0', 'Environment=HF_HUB_OFFLINE=1',
                          'NoNewPrivileges=yes', 'UMask=0077', 'start.sh', 'stop.sh'):
             self.assertIn(expected, unit)
+        gateway = (ROOT / 'contrib/nemochonk-policy.service').read_text(encoding='utf-8')
+        for expected in ('BindsTo=nemochonk-hyperflare.service', 'NoNewPrivileges=yes', 'UMask=0077'):
+            self.assertIn(expected, gateway)
+        exec_start, = (line.split('=', 1)[1].split() for line in gateway.splitlines() if line.startswith('ExecStart='))
+        script = exec_start.index('%h/nemochonk_nano-hyperflare/tools/reasoning_policy.py')
+        import reasoning_policy
+        args = reasoning_policy.build_parser().parse_args(exec_start[script + 1:])
+        self.assertEqual((args.port, args.upstream_port, args.retry_max_tokens, args.auto_budget), (8889, 8888, 16384, False))
 
     def test_serving_keeps_an_8_gib_host_prefix_cache_unless_disabled(self):
         def serve_args(**env):

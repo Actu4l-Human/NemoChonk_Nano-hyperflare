@@ -1,0 +1,30 @@
+# User systemd unit for the loopback reasoning-policy gateway in front of nemochonk-hyperflare.service.
+#
+# The gateway listens on 127.0.0.1:8889 and forwards to the server on 127.0.0.1:8888. A non-streaming
+# chat completion that ends with finish_reason=length is sent once more with max_tokens=16384.
+# Streaming requests pass through unchanged, because a retry cannot replace bytes already sent.
+#
+# Install after nemochonk-hyperflare.service:
+#   cp contrib/nemochonk-policy.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now nemochonk-policy.service
+#
+# Point non-streaming clients at http://127.0.0.1:8889/v1.
+
+[Unit]
+Description=Length-retry gateway for NemoChonk Nano Heretic (loopback 127.0.0.1:8889)
+BindsTo=nemochonk-hyperflare.service
+After=nemochonk-hyperflare.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/nemochonk_nano-hyperflare
+ExecStart=/usr/bin/python3.12 -EBs %h/nemochonk_nano-hyperflare/tools/reasoning_policy.py --upstream-port 8888 --port 8889
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=nemochonk-hyperflare.service

@@ -161,6 +161,10 @@ Nsight Systems traces of one client (3 requests of 256 tokens, CUDA graphs trace
 
 We have not inspected Alzeo's weight formats, so the causes below are inferred from kernel timings and names. A device memory copy on this GB10 moves 230 GB/s, so reading the GDP projection as BF16 takes at least 490 µs per call. Alzeo's kernel for it takes 352 µs, which is consistent with reading a smaller encoding than BF16. Its LM head time is spent in a kernel named `screen_bits`, which suggests a low-bit screening pass rather than a full BF16 pass. The checkpoint's `params.json` declares FP8 E4M3 weights with 32-element blocks and UE8M0 scales (MXFP8) for its projections, which is the format `gdp-fast` uses. Alzeo verified 2.22 tokens per step in this trace against 2.42 for Flare. Fewer tokens per step would touch fewer experts, which may explain part of the expert gap. Per token, the traced steps cost 16.8 ms in Alzeo and 20.9 ms in `draft-slim-head`.
 
+The default `gdp-fast` profile, traced the same way, does less GPU work per verify step than Alzeo: 36.0 against 37.3 ms. MXFP8 halves the bytes of the GDP projection (7.7 ms per step) and of the LM head (3.4 ms against 2.5 ms for Alzeo's `screen_bits`). Its decode gap is tokens per step: 1.93 against 2.22 in this trace. A low-bit LM head screen could save at most 0.9 ms of the 36 ms step, and it would change the temperature-1 distribution, so we did not build one.
+
+In the earlier v0.7.10 A/B, `gdp-fast` accepted as many tokens per full-width round as `draft-fast` at 1 client (2.22 against 2.28), but verified only one draft token in 31% of its rounds, against 4% for `draft-fast`. We built two runtimes that make Helios's survival forecast more optimistic up to batch 4 (exponent 0.5 or 0.75 instead of 1, same core) and ran 5 rotated rounds at 1 to 16 clients. Both nearly removed the narrow rounds at 1 client, but tokens per round did not rise (2.15 and 2.26 against 2.24), and tokens per GPU second moved -10.6 to +10.7% between paired rounds with no consistent sign at 1, 2 or 4 clients. The stock forecast stays, and neither runtime ships. The fixed-width profiles (`draft-fixed`, `gdp-fixed`) do not start on the default 16-slot cores: Flare reports `rank 0 lacks speculative graph for batch 16 within selected generation geometry`.
+
 On the same engine-neutral text and vision checks with one seed, `gdp-fast` (16 slots) scored 33/35 and 15/16, and Alzeo scored 34/35 and 15/16. Both engines answered "White" to one solid-color image.
 
 ### Lossless 12-bit storage (experimental)
@@ -183,6 +187,8 @@ The 64-row grouping replaced a row-major layout. In batch-1 traces it cut the LM
 The previous-layout column comes from an earlier run against its own `draft-fast` baseline. At 8 requests the batch mix varies between runs (`draft-fast` took 82.8 ms per round in the earlier run and 92.5 ms in this one). `draft-slim-all` was slower at 8 requests in 2 of 3 earlier rounds and faster in all 3 rounds here, so it stays experimental until another run confirms it. `gdp-fast` (lossy) took 37.6 ms per round at 1 request in the earlier run.
 
 At 1 client, median per-request decode speed was 49.3 tok/s for `draft-fast`, 50.5 for `draft-slim-head` and 51.7 for `draft-slim-all`. End-to-end totals at 2 to 16 clients moved with the varying output lengths and were not consistent in every round. On the engine-neutral text and vision checks with one seed, `draft-fast` scored 34/35 and 15/16, `draft-slim-head` 34/35 and 16/16, and `draft-slim-all` 34/35 and 15/16. The teacher-forced comparison under [Drift from the original target weights](#drift-from-the-original-target-weights) is the sharper check: `draft-slim-head` matches a rerun of the reference. `gdp-fast` stays the default because MXFP8 halves its GDP and LM head bytes, at the measured cost of about 0.002 nats per token.
+
+The 12-bit GDP kernel has no headroom left on GB10. At 4 rows it takes 435 µs per call, which reads the planes at 195 GB/s. A kernel that only reads the same tiled planes and sums them reaches 197 to 199 GB/s, with byte or 32-bit loads and with K split 1 to 8 ways, and the same layout read at BF16 width reaches 207 GB/s. The 230 GB/s device copy rate counts a read and a write, so it is not a reachable target for a read-only GEMV. Replacing the padded 16-row `tl.dot` with per-row multiplies and sums was slower: 615 against 435 µs at 4 rows.
 
 The slim12 patches anchor on exact recipe text, so a recipe pin bump can break them. Only the slim profiles fail, and the export refuses to run rather than build something wrong.
 
@@ -230,8 +236,8 @@ python3.12 tools/qualify.py mmlu --label gdp-fast --retry-capped .work/quality.j
 # Proportional per-request thinking budget (87.5% of max_tokens) + automatic 16K retry on finish_reason=length
 python3.12 tools/qualify.py mmlu --label gdp-fast --holdout --auto-thinking-budget --auto-retry-max-tokens 16384 --receipt .work/mmlu-policy.jsonl
 
-# Optional loopback HTTP gateway injecting proportional thinking_token_budget and retrying length truncations
-python3.12 tools/reasoning_policy.py --upstream-port 8888 --port 8889 --retry-max-tokens 16384
+# Loopback HTTP gateway: retries non-streaming length truncations once at 16384 tokens (add --auto-budget for a proportional thinking budget)
+python3.12 tools/reasoning_policy.py --upstream-port 8888 --port 8889
 
 # Long-context needle retrieval up to ~1.04M tokens (--retrieve lexical or --retrieve-hybrid 50%-overlap BM25 + 3-gram)
 python3.12 tools/qualify.py context --sizes 524288 --positions 50 --retrieve-hybrid --receipt .work/context-512k.jsonl
@@ -240,6 +246,10 @@ python3.12 tools/qualify.py context --sizes 524288 --positions 50 --retrieve-hyb
 ## Systemd User Service (`contrib/`)
 
 After preparing a core and completing one interactive `./start.sh` launch so `$STATE_DIR/trust.toml` records your local publisher key, you can run the loopback server under `systemd --user` via [`contrib/nemochonk-hyperflare.service`](contrib/nemochonk-hyperflare.service) (`PREPARE=0`, `HF_HUB_OFFLINE=1`, `UMask=0077`, `NoNewPrivileges=yes`).
+
+Install [`contrib/nemochonk-policy.service`](contrib/nemochonk-policy.service) beside it to run `tools/reasoning_policy.py` on `127.0.0.1:8889`. Point non-streaming clients at port 8889: a chat completion that stops with `finish_reason=length` is sent once more with `max_tokens=16384`. Streaming requests pass through unchanged, because the gateway cannot take back tokens it already sent.
+
+On the 196 held-out MMLU-Pro questions with `gdp-fast`, the retry raised correct answers from 160 to 163 with seed 42 and from 158 to 160 with seed 73. Each comparison is paired inside one run, because a capped first attempt scores zero at 4,096 tokens. Across both seeds, 11 of 392 answers hit the cap, the retry rescued 5, one still hit 16,384, and retries added 22 to 25% to the total request time. A proportional thinking budget with the same retry scored 160 with seed 42 and never reached the cap, so the gateway injects one only with `--auto-budget`.
 
 After you pull a change to `requirements/`, run `./scripts/prepare.sh` once before you restart the service. New pins build a new exporter and core, and `PREPARE=0` refuses to start without them.
 

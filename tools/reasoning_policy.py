@@ -448,7 +448,7 @@ class PolicyProxyServer(ThreadingHTTPServer):
         port: int | tuple[str, int] = 8889,
         upstream_port: int = 8888,
         *,
-        auto_budget: bool = True,
+        auto_budget: bool = False,
         ratio: float = 0.875,
         min_answer_tokens: int = 256,
         retry_max_tokens: int = 16384,
@@ -501,7 +501,7 @@ def start_proxy(
     port: int = 8889,
     upstream_port: int = 8888,
     *,
-    auto_budget: bool = True,
+    auto_budget: bool = False,
     ratio: float = 0.875,
     min_answer_tokens: int = 256,
     retry_max_tokens: int = 16384,
@@ -528,7 +528,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--port', type=int, default=8889, help='Loopback listen port on 127.0.0.1 (default: 8889)')
     parser.add_argument('--ratio', type=float, default=0.875, help='Proportional thinking budget ratio in (0, 1) (default: 0.875)')
     parser.add_argument('--min-answer-tokens', type=int, default=256, help='Minimum reserved answer tokens (default: 256)')
-    parser.add_argument('--no-auto-budget', action='store_true', help='Disable automatic thinking_token_budget injection')
+    parser.add_argument('--auto-budget', action='store_true', help='Inject a proportional thinking_token_budget (default: off)')
     parser.add_argument('--retry-max-tokens', type=int, default=16384, help='Max tokens for single length-truncation retry; 0 disables (default: 16384)')
     return parser
 
@@ -540,7 +540,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         server = PolicyProxyServer(
             port=args.port,
             upstream_port=args.upstream_port,
-            auto_budget=not args.no_auto_budget,
+            auto_budget=args.auto_budget,
             ratio=args.ratio,
             min_answer_tokens=args.min_answer_tokens,
             retry_max_tokens=args.retry_max_tokens,

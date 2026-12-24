@@ -338,7 +338,7 @@ class ReasoningPolicyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rp.PolicyProxyServer(port=up_port, upstream_port=up_port)
 
-            with rp.start_proxy(port=0, upstream_port=up_port, retry_max_tokens=16384) as proxy:
+            with rp.start_proxy(port=0, upstream_port=up_port, auto_budget=True, retry_max_tokens=16384) as proxy:
                 self.assertEqual(proxy.server_address[0], '127.0.0.1')
                 proxy_port = proxy.port
 
@@ -473,19 +473,21 @@ class ReasoningPolicyTests(unittest.TestCase):
         self.assertEqual(defaults.port, 8889)
         self.assertEqual(defaults.ratio, 0.875)
         self.assertEqual(defaults.min_answer_tokens, 256)
-        self.assertFalse(defaults.no_auto_budget)
+        self.assertFalse(defaults.auto_budget)
         self.assertEqual(defaults.retry_max_tokens, 16384)
+        with rp.start_proxy(port=0, upstream_port=8888) as proxy:
+            self.assertEqual((proxy.auto_budget, proxy.retry_max_tokens), (False, 16384))
 
         custom = parser.parse_args([
             '--upstream-port', '9000',
             '--port', '9001',
             '--ratio', '0.75',
             '--min-answer-tokens', '512',
-            '--no-auto-budget',
+            '--auto-budget',
             '--retry-max-tokens', '0',
         ])
         self.assertEqual(
-            (custom.upstream_port, custom.port, custom.ratio, custom.min_answer_tokens, custom.no_auto_budget, custom.retry_max_tokens),
+            (custom.upstream_port, custom.port, custom.ratio, custom.min_answer_tokens, custom.auto_budget, custom.retry_max_tokens),
             (9000, 9001, 0.75, 512, True, 0),
         )
 
