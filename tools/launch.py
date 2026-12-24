@@ -59,9 +59,9 @@ GDP_FAST = Export(7, (*GDP_SM121.extra, '--lm-head-quantization', 'mxfp8', '--dr
 DRAFT_FAST = Export(7, (*DRAFT.extra, '--sm121-full-moe', '--draft-vocab-size', '65536'), gb10=True)
 # Experimental: GDP wqkv_gate in a lossless 12-bit layout for decode graphs of at most 16 rows.
 DRAFT_SLIM = Export(7, (*DRAFT_FAST.extra, '--gdp-quantization', 'slim12'), gb10=True, slim=True)
-# Experimental: a lossless 12-bit copy of the 262,144-row LM head for the same small decode graphs.
-DRAFT_SLIM_HEAD = Export(7, (*DRAFT_FAST.extra, '--lm-head-quantization', 'slim12'), gb10=True, slim=True)
-DRAFT_SLIM_ALL = Export(7, (*DRAFT_SLIM.extra, '--lm-head-quantization', 'slim12'), gb10=True, slim=True)
+# Lossless BF12 + CSR LM head from upstream recipes (#552), in place of the retired slim12 head.
+DRAFT_SLIM_HEAD = Export(7, (*DRAFT_FAST.extra, '--lm-head-quantization', 'bf12'), gb10=True)
+DRAFT_SLIM_ALL = Export(7, (*DRAFT_SLIM.extra, '--lm-head-quantization', 'bf12'), gb10=True, slim=True)
 PROFILES = {
     'control': Profile(CONTROL, 3), 'native': Profile(CONTROL, 0), 'short': Profile(CONTROL, 1),
     'draft': Profile(DRAFT, 3), 'deep': Profile(DRAFT, 7), 'draft-fixed': Profile(DRAFT, 3, 'fixed'),

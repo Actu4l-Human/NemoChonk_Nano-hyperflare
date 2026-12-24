@@ -63,7 +63,7 @@ Select a profile via `--profile <name>` on `./start.sh` / `./scripts/prepare.sh`
 | Profile | Core family | Max MTP drafts | Verification | Export & kernel details |
 |---|---|---:|---|---|
 | `gdp-fast` (default) | `GDP_FAST` | 3 | `adaptive` | Recommended GB10 speed & memory profile: `--sm121-full-moe` + MXFP8 target GDP & `--lm-head-quantization mxfp8` + `--draft-vocab-size 65536` NVFP4 draft shortlist (lossy GDP & LM head) |
-| `draft-slim-head` | `DRAFT_SLIM_HEAD` | 3 | `adaptive` | Recommended lossless-target profile: `draft-fast` + `--lm-head-quantization slim12`, a bit-exact 12-bit copy of the LM head read by decode graphs of up to 16 rows (+1.15 GiB, [details](#lossless-12-bit-storage-experimental)) |
+| `draft-slim-head` | `DRAFT_SLIM_HEAD` | 3 | `adaptive` | Lossless-target profile on the `pin-bump` branch: `draft-fast` + upstream `--lm-head-quantization bf12` (recipes #552, bit-exact BF12 + CSR LM head). Not yet benchmarked against `draft-fast` on these pins. |
 | `draft-fast` | `DRAFT_FAST` | 3 | `adaptive` | Lossless-target profile without slim layouts: original target weights + `--sm121-full-moe` + `--draft-vocab-size 65536` NVFP4 draft shortlist. The target still verifies against all 262,144 tokens. |
 | `draft` | `DRAFT` | 3 | `adaptive` | Original target weights with `--draft-head-quantization nvfp4` (7-draft export capacity) |
 | `draft-slim` | `DRAFT_SLIM` | 3 | `adaptive` | Experimental: `draft-fast` + `--gdp-quantization slim12`, a lossless 12-bit layout for GDP `wqkv_gate` read by a Triton kernel in decode graphs of up to 16 rows ([details](#lossless-12-bit-storage-experimental)) |
@@ -191,7 +191,7 @@ At 1 client, median per-request decode speed was 49.3 tok/s for `draft-fast`, 50
 
 The 12-bit GDP kernel has no headroom left on GB10. At 4 rows it takes 435 µs per call, which reads the planes at 195 GB/s. A kernel that only reads the same tiled planes and sums them reaches 197 to 199 GB/s, with byte or 32-bit loads and with K split 1 to 8 ways, and the same layout read at BF16 width reaches 207 GB/s. The 230 GB/s device copy rate counts a read and a write, so it is not a reachable target for a read-only GEMV. Replacing the padded 16-row `tl.dot` with per-row multiplies and sums was slower: 615 against 435 µs at 4 rows.
 
-The slim12 patches anchor on exact recipe text, so a recipe pin bump can break them. Only the slim profiles fail, and the export refuses to run rather than build something wrong.
+The slim12 patches anchor on exact recipe text, so a recipe pin bump can break them. Only the slim profiles fail, and the export refuses to run rather than build something wrong. On the `pin-bump` branch (recipes `99bb1183`) the GB10 and slim12 GDP patches are re-anchored, and the slim12 LM-head patches are replaced by upstream `bf12`.
 
 ### Drift from the original target weights
 
