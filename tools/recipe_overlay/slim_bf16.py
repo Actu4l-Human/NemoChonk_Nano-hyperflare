@@ -9,6 +9,10 @@ their true value beside the value the planes decode to. The kernel adds ``x * (t
 two FP32 products, so the dot product uses the original weights. ``reconstruct_slim_bf16``
 returns the original bits.
 
+Both planes are stored in ``tile_rows``-row groups, block-major inside each group, so every 128-column
+step of the GEMV reads one contiguous chunk per plane. On GB10 this cut the 18432 x 3072 GDP projection
+from 465 to 430 us and the 262144 x 3072 head from 5.47 to 5.14 ms at 4 activation rows.
+
 Graphs with at most ``MAX_SLIM_ROWS`` activation rows read only the planes (75% of the BF16 bytes).
 Larger graphs, including 32-row verify graphs and prefill, keep the original BF16 tensor and b12x's
 projection: on GB10 the slim kernel lost to b12x at 32 rows. The kernel stores in the output's dtype,
@@ -29,11 +33,13 @@ from ignition.preparation.triton import launch_triton, prepare_triton
 
 BLOCK = 128
 MAX_SLIM_ROWS = 16
-# (BN, num_warps, num_stages) for up to 16 rows, from a GB10 sweep on 18432 x 3072.
-SCHEDULE = (32, 8, 5)
+# Rows per contiguous plane group; also the kernel's BN. Matrices with fewer or indivisible rows use 16.
+TILE_ROWS = 64
+# (num_warps, num_stages, loop unroll) for up to 16 rows, from a GB10 sweep on 18432 x 3072.
+SCHEDULE = (8, 2, 1)
 # Vocabulary heads (N >= VOCAB_ROWS), from a GB10 sweep on the 262144 x 3072 LM head.
 VOCAB_ROWS = 65536
-VOCAB_SCHEDULE = (16, 4, 5)
+VOCAB_SCHEDULE = (16, 2, 2)
 # Rows encoded per pass; bounds the INT32 temporaries for a 262144-row head to about 1 GiB.
 ENCODE_ROWS = 16384
 
@@ -50,6 +56,7 @@ class SlimBF16Weight:
     coded_values: torch.Tensor
     base: int
     max_row_outliers: int
+    tile_rows: int
 
     @property
     def shape(self):
@@ -79,6 +86,9 @@ def encode_slim_bf16(weight: torch.Tensor, *, allocate=None) -> SlimBF16Weight:
     n, k = weight.shape
     if k % BLOCK:
         raise ValueError(f'slim BF16 encoding needs K divisible by {BLOCK}, got {k}')
+    tile = TILE_ROWS if n % TILE_ROWS == 0 else 16
+    if n % tile:
+        raise ValueError(f'slim BF16 encoding needs N divisible by 16, got {n}')
     device = weight.device
     histogram = torch.zeros(256, dtype=torch.int64, device=device)
     for start in range(0, n, ENCODE_ROWS):
@@ -101,9 +111,13 @@ def encode_slim_bf16(weight: torch.Tensor, *, allocate=None) -> SlimBF16Weight:
         exponent = (bits >> 7) & 0xFF
         in_window = (exponent >= base) & (exponent <= base + 15)
         offset = torch.where(in_window, exponent - base, torch.zeros_like(exponent))
-        lo[start:start + rows_here] = (((bits >> 8) & 0x80) | (bits & 0x7F)).to(torch.uint8)
+        groups = rows_here // tile
+        lo.view(-1)[start * k:(start + rows_here) * k].view(groups, k // BLOCK, tile, BLOCK).copy_(
+            (((bits >> 8) & 0x80) | (bits & 0x7F)).to(torch.uint8).view(groups, tile, k // BLOCK, BLOCK).transpose(1, 2))
         pairs = offset.view(rows_here, k // BLOCK, 2, BLOCK // 2)
-        hi[start:start + rows_here] = (pairs[:, :, 0] | (pairs[:, :, 1] << 4)).to(torch.uint8).reshape(rows_here, k // 2)
+        packed = (pairs[:, :, 0] | (pairs[:, :, 1] << 4)).to(torch.uint8)
+        hi.view(-1)[start * k // 2:(start + rows_here) * k // 2].view(groups, k // BLOCK, tile, BLOCK // 2).copy_(
+            packed.view(groups, tile, k // BLOCK, BLOCK // 2).transpose(1, 2))
         rows, col = torch.nonzero(~in_window, as_tuple=True)
         if rows.numel():
             counts[start:start + rows_here] = torch.bincount(rows, minlength=rows_here)
@@ -111,7 +125,7 @@ def encode_slim_bf16(weight: torch.Tensor, *, allocate=None) -> SlimBF16Weight:
             true_parts.append(chunk[rows, col])
             coded_parts.append(((((bits >> 8) & 0x80) << 8) | (base << 7) | (bits & 0x7F))[rows, col]
                                .to(torch.int16).view(torch.bfloat16))
-        del bits, exponent, in_window, offset, pairs
+        del bits, exponent, in_window, offset, pairs, packed
     row_ptr = torch.zeros(n + 1, dtype=torch.int32, device=device)
     row_ptr[1:] = torch.cumsum(counts, 0)
     # Keep every plane non-empty so the kernel's masked loads always have a valid base address.
@@ -122,14 +136,17 @@ def encode_slim_bf16(weight: torch.Tensor, *, allocate=None) -> SlimBF16Weight:
     planes = [lo, hi, *small]
     for tensor in planes:
         record_numeric_tensor(tensor)
-    return SlimBF16Weight(weight, *planes, base=base, max_row_outliers=int(counts.max()) if n else 0)
+    return SlimBF16Weight(weight, *planes, base=base, max_row_outliers=int(counts.max()) if n else 0,
+                          tile_rows=tile)
 
 
 def reconstruct_slim_bf16(weight: SlimBF16Weight) -> torch.Tensor:
     """Rebuild the original BF16 tensor from the planes and outliers alone."""
     n, k = weight.shape
-    lo = weight.lo.to(torch.int32)
-    packed = weight.hi.to(torch.int32).view(n, k // BLOCK, BLOCK // 2)
+    t = weight.tile_rows
+    lo = weight.lo.view(n // t, k // BLOCK, t, BLOCK).transpose(1, 2).reshape(n, k).to(torch.int32)
+    packed = weight.hi.view(n // t, k // BLOCK, t, BLOCK // 2).transpose(1, 2).reshape(n, k // BLOCK, BLOCK // 2)
+    packed = packed.to(torch.int32)
     offset = torch.stack((packed & 15, packed >> 4), 2).reshape(n, k)
     bits = ((lo & 0x80) << 8) | ((offset + weight.base) << 7) | (lo & 0x7F)
     out = bits.to(torch.int16).view(torch.bfloat16).clone()
@@ -143,19 +160,24 @@ def reconstruct_slim_bf16(weight: SlimBF16Weight) -> torch.Tensor:
 
 @triton.jit
 def _slim_gemv(X, LO, HI, ROW_PTR, COL, TRUE, CODED, OUT, M, N, K: tl.constexpr, BASE: tl.constexpr,
-               BM: tl.constexpr, BN: tl.constexpr, MAX_OUTLIERS: tl.constexpr):
+               BM: tl.constexpr, BN: tl.constexpr, MAX_OUTLIERS: tl.constexpr, UNROLL: tl.constexpr):
+    # BN equals the weight's tile_rows, so every program owns one contiguous plane group.
     pid = tl.program_id(0)
     rn = pid * BN + tl.arange(0, BN)
+    rl = tl.arange(0, BN)
     rm = tl.arange(0, BM)
     half = tl.arange(0, 64)
     n_mask = rn < N
     m_mask = rm < M
     acc = tl.zeros((BM, BN), dtype=tl.float32)
-    for kb in range(0, K // 128):
+    lo_group = LO + pid * (K // 128) * BN * 128
+    hi_group = HI + pid * (K // 128) * BN * 64
+    for kb in tl.range(0, K // 128, loop_unroll_factor=UNROLL):
         k0 = kb * 128
-        lo_a = tl.load(LO + rn[:, None] * K + k0 + half[None, :], mask=n_mask[:, None], other=0).to(tl.int32)
-        lo_b = tl.load(LO + rn[:, None] * K + k0 + 64 + half[None, :], mask=n_mask[:, None], other=0).to(tl.int32)
-        packed = tl.load(HI + rn[:, None] * (K // 2) + kb * 64 + half[None, :], mask=n_mask[:, None], other=0).to(tl.int32)
+        lo_tile = lo_group + kb * BN * 128 + rl[:, None] * 128
+        lo_a = tl.load(lo_tile + half[None, :]).to(tl.int32)
+        lo_b = tl.load(lo_tile + 64 + half[None, :]).to(tl.int32)
+        packed = tl.load(hi_group + kb * BN * 64 + rl[:, None] * 64 + half[None, :]).to(tl.int32)
         w_a = (((lo_a & 0x80) << 8) | (((packed & 15) + BASE) << 7) | (lo_a & 0x7F)).to(tl.int16).to(tl.bfloat16, bitcast=True)
         w_b = (((lo_b & 0x80) << 8) | (((packed >> 4) + BASE) << 7) | (lo_b & 0x7F)).to(tl.int16).to(tl.bfloat16, bitcast=True)
         x_a = tl.load(X + rm[:, None] * K + k0 + half[None, :], mask=m_mask[:, None], other=0.0)
@@ -176,10 +198,11 @@ def _slim_gemv(X, LO, HI, ROW_PTR, COL, TRUE, CODED, OUT, M, N, K: tl.constexpr,
 
 
 def slim_schedule(rows: int, n: int, k: int, weight: SlimBF16Weight):
-    bn, warps, stages = VOCAB_SCHEDULE if n >= VOCAB_ROWS else SCHEDULE
-    options = dict(K=k, BASE=weight.base, BM=16, BN=bn, MAX_OUTLIERS=weight.max_row_outliers,
+    warps, stages, unroll = VOCAB_SCHEDULE if n >= VOCAB_ROWS else SCHEDULE
+    bn = weight.tile_rows
+    options = dict(K=k, BASE=weight.base, BM=16, BN=bn, MAX_OUTLIERS=weight.max_row_outliers, UNROLL=unroll,
                    num_warps=warps, num_stages=stages)
-    return (triton.cdiv(n, bn), 1, 1), options
+    return (n // bn, 1, 1), options
 
 
 class SlimProjection:

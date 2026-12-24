@@ -147,29 +147,58 @@ python3.12 tools/bench_openai.py --url http://127.0.0.1:8888 --model NemoChonk-N
 | 4 | 94.3 | 79.3 | 86.9 | 31.5 | 27.5 | 36.3 |
 | 16 | 153.4 | 134.3 | 138.2 | 13.4 | 11.8 | 15.2 |
 
-`gdp-fast` matches or beats Alzeo on total output at every load, because its first token arrives sooner (183 against 261 ms at 1 client, 741 against 1,347 ms at 16). Alzeo decodes each request 10 to 16% faster. With original target weights, Alzeo decodes 46% faster than `draft` at 1 client while both accept the same number of tokens per verify step (2.38 against 2.35), so the gap is the cost of each step.
+`gdp-fast` matches or beats Alzeo on total output at every load, because its first token arrives sooner (183 against 261 ms at 1 client, 741 against 1,347 ms at 16). Alzeo decodes each request 10 to 16% faster. Alzeo also decodes 46% faster than `draft` at 1 client while both accept about the same number of tokens per verify step (2.38 against 2.35), so the gap is the cost of each step.
+
+Nsight Systems traces of one client (3 requests of 256 tokens, CUDA graphs traced per kernel) show where that time goes. Flare's GPU is busy 98% of each step in both cases, so the gap is kernel time, not launch or scheduling overhead.
+
+| GPU time per verify step (ms) | `draft-slim-head` | Alzeo |
+|---|---:|---:|
+| GDP `wqkv_gate` projection (18,432 × 3,072, 32 calls) | 15.7 | 11.1 |
+| Routed and shared experts | 12.7 | 9.1 |
+| LM head (262,144 × 3,072) | 5.6 | 2.6 |
+| Everything else, including idle gaps | 16.5 | 14.6 |
+| Step total (wall) | 50.5 | 37.3 |
+
+Two of these gaps come from reading fewer weight bytes, not from faster arithmetic. A device memory copy on this GB10 moves 230 GB/s, so reading the GDP projection as BF16 takes at least 490 µs per call. Alzeo's kernel takes 352 µs, so it reads a smaller encoding. Its LM head runs a low-bit screening kernel (`screen_bits`) instead of a full BF16 pass. The checkpoint's `params.json` declares FP8 E4M3 weights with 32-element blocks and UE8M0 scales (MXFP8) for its projections, which is the format `gdp-fast` uses. Alzeo also verified 2.22 tokens per step in this trace against 2.42 for Flare, so it loads fewer experts per step. Per token, the traced steps cost 16.8 ms in Alzeo and 20.9 ms in `draft-slim-head`.
 
 On the same engine-neutral text and vision checks with one seed, `gdp-fast` (16 slots) scored 33/35 and 15/16, and Alzeo scored 34/35 and 15/16. Both engines answered "White" to one solid-color image.
 
 ### Lossless 12-bit storage (experimental)
 
-The slim12 layout stores each BF16 weight as one byte of sign and mantissa plus a 4-bit exponent offset from a per-matrix base. Weights outside the 16-exponent window are kept exactly in a per-row list, and the original BF16 bits rebuild from the layout (`tests/test_slim_bf16.py`). Decode graphs of up to 16 rows read 75% of the BF16 bytes through a Triton kernel that accumulates in FP32 and stores in the output's dtype. Larger graphs and prefill keep the BF16 tensor, so a core holds both copies.
+The slim12 layout stores each BF16 weight as one byte of sign and mantissa plus a 4-bit exponent offset from a per-matrix base. Weights outside the 16-exponent window are kept exactly in a per-row list, and the original BF16 bits rebuild from the layout (`tests/test_slim_bf16.py`). Both byte planes are stored in 64-row groups, so each 128-column step of the kernel reads one contiguous chunk per plane. Decode graphs of up to 16 rows read 75% of the BF16 bytes through a Triton kernel that accumulates in FP32 and stores in the output's dtype. Larger graphs and prefill keep the BF16 tensor, so a core holds both copies.
 
 - `--gdp-quantization slim12` covers the GDP `wqkv_gate` weights (+2.6 GiB).
 - `--lm-head-quantization slim12` covers the 262,144 × 3,072 LM head (+1.15 GiB). It rebuilds bit-exact with 104,951 outlier weights (0.013%, at most 6 per row). On its own, the kernel computed FP32 logits in 5.27 ms against 6.86 ms for cuBLAS BF16 at 4 rows (23% faster), and 22.5% faster at 16 rows. Its largest difference from an FP64 reference was 2.3e-5, which comes from FP32 accumulation order.
 
-On Hyperflare v0.7.10, over 3 rounds of `tools/bench_openai.py` at 1 to 16 clients, `draft-slim-head` cut GPU time per verify round against `draft-fast` in all 9 paired rounds at 1 to 4 requests. It was flat at 16 requests and mixed at 6 to 8. `draft-slim-all` cut more at 1 to 4 requests but was 6% slower at 8 requests in 2 of 3 rounds, so it stays experimental.
+The 64-row grouping replaced a row-major layout. In batch-1 traces it cut the LM head from 5.31 to 5.05 ms per step and the GDP projection from 15.00 to 14.90 ms. Over 3 rounds of `tools/bench_openai.py` at 1 to 16 clients on Hyperflare v0.7.10, both slim profiles cut GPU time per verify round against `draft-fast` in every paired round at 1 and 2 requests.
 
-| GPU time per verify round, median of 3 rounds (ms) | `draft-fast` | `draft-slim-head` | `draft-slim-all` | `gdp-fast` (lossy) |
+| GPU time per verify round, median of 3 rounds (ms) | `draft-fast` | `draft-slim-head` | `draft-slim-all` | Previous row-major layout: head, all |
 |---|---:|---:|---:|---:|
-| 1 request | 51.86 | 50.64 (-2.8%) | 49.73 (-4.9%) | 37.60 |
-| 2 requests | 61.68 | 60.08 (-2.6%) | 59.13 (-3.8%) | 48.01 |
-| 4 requests | 73.11 | 71.03 (-3.4%) | 69.75 (-4.9%) | 57.89 |
-| 16 requests | 97.35 | 97.10 (-0.7%) | 97.20 (-0.2%) | 85.83 |
+| 1 request | 52.03 | 49.91 (-4.1%) | 48.87 (-6.1%) | -2.8%, -4.9% |
+| 2 requests | 61.47 | 59.05 (-3.6%) | 58.50 (-4.8%) | -2.6%, -3.8% |
+| 4 requests | 72.74 | 70.93 (-3.0%) | 68.88 (-4.8%) | -3.4%, -4.9% |
+| 8 requests | 92.45 | 90.88 (-1.7%) | 86.13 (-4.7%) | -2.7%, +6.3% |
+| 16 requests | 97.25 | 96.84 (-0.4%) | 96.57 (-0.7%) | -0.7%, -0.2% |
 
-At 1 client, per-request decode speed for `draft-slim-head` rose 8.3% against `draft-fast` (median, 3 of 3 rounds higher). End-to-end totals at 2 to 16 clients moved with the varying output lengths and were not consistent in every round. On the engine-neutral text and vision checks with one seed, `draft-fast` scored 33/35 and 15/16, `draft-slim-head` 34/35 and 15/16, and `draft-slim-all` 33/35 and 14/16. One seed cannot separate these differences from sampling noise. `gdp-fast` stays the default because MXFP8 halves its GDP and LM head bytes.
+The previous-layout column comes from an earlier run against its own `draft-fast` baseline. At 8 requests the batch mix varies between runs (`draft-fast` took 82.8 ms per round in the earlier run and 92.5 ms in this one). `draft-slim-all` was slower at 8 requests in 2 of 3 earlier rounds and faster in all 3 rounds here, so it stays experimental until another run confirms it. `gdp-fast` (lossy) took 37.6 ms per round at 1 request in the earlier run.
+
+At 1 client, median per-request decode speed was 49.3 tok/s for `draft-fast`, 50.5 for `draft-slim-head` and 51.7 for `draft-slim-all`. End-to-end totals at 2 to 16 clients moved with the varying output lengths and were not consistent in every round. On the engine-neutral text and vision checks with one seed, `draft-fast` scored 34/35 and 15/16, `draft-slim-head` 34/35 and 16/16, and `draft-slim-all` 34/35 and 15/16. The teacher-forced comparison under [Drift from the original target weights](#drift-from-the-original-target-weights) is the sharper check: `draft-slim-head` matches a rerun of the reference. `gdp-fast` stays the default because MXFP8 halves its GDP and LM head bytes, at the measured cost of about 0.002 nats per token.
 
 The slim12 patches anchor on exact recipe text, so a recipe pin bump can break them. Only the slim profiles fail, and the export refuses to run rather than build something wrong.
+
+### Drift from the original target weights
+
+Accuracy checks with one seed cannot separate small profile differences from sampling noise, so we also compared next-token distributions directly. `draft-fast` generated one continuation for each of 57 prompts (the 35 text checks and 22 held-out MMLU-Pro questions). Every core then scored the same 4,995 positions with teacher forcing: one Completions request per position with `max_tokens: 1` and `logprob_token_ids` set to the reference's top 20 plus the reference token. Each core reports logprobs for an identical candidate set. A second launch of `draft-fast` gives the run-to-run floor, which comes from nondeterministic expert reduction order.
+
+| Against `draft-fast` | Rerun of `draft-fast` | `draft-slim-head` | `gdp-fast` |
+|---|---:|---:|---:|
+| Mean KL per token (nats) | 0.0073 | 0.0074 | 0.0104 |
+| Median KL per token | 0.00074 | 0.00079 | 0.00121 |
+| Extra NLL of the reference token (nats) | +0.0037 | +0.0039 | +0.0058 |
+| Same top-1 token | 97.3% | 97.1% | 96.3% |
+| Prompts with mean KL above the rerun | — | 31/57 | 49/57 |
+
+`draft-slim-head` is indistinguishable from a rerun of the reference. `gdp-fast` adds a small, consistent drift: about 0.002 nats per token and 1 point of top-1 agreement beyond the floor, with more drift on MMLU-Pro than on the short text checks. The KL treats probability outside the candidate set as one bucket, so it is a lower bound. A core's own top token fell outside the candidate set at no more than 2 of 4,995 positions. Prompt logprobs (`--prompt-logprobs`) would score whole prompts in one request, but the Mistral 5 recipe does not support them in Hyperflare v0.7.10.
 
 ### Quality, Vision, MMLU-Pro, and Long-Context Qualification
 
