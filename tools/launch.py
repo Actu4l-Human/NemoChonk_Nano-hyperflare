@@ -23,6 +23,10 @@ from recipe_patches import apply_patches, patch_digest
 from steering import validate_sidecar
 
 AUTOTUNE_EFFORTS = ('off', 'default', 'audit')
+# hyperflare-inference #1302 (open): skip the GPU KV-codec Green Context reservation, which holds
+# 8 of 48 GB10 SMs on R580 drivers although serving never enables GPU KV compression.
+# 48 SMs: +8.3% prefill at 32K and +6.7% at 128K on gdp-fast; decode within noise; drift unchanged.
+CODEC_PATCH = stack.ROOT / 'patches/ignition-no-gpu-kv-codec.diff'
 
 
 @dataclass(frozen=True)
@@ -36,7 +40,7 @@ class Export:
         return ['--gpus', '0', '--max-concurrency', str(slots), '--image-concurrency', str(image_concurrency),
                 '--prefill-chunk-size', '4096', '--autotune-effort', autotune_effort,
                 '--mtp-draft-tokens', str(self.drafts), '--speculative-token-capacity', '32',
-                '--include-no-mtp', *self.extra]
+                '--include-no-mtp', *self.extra, '--no-gpu-kv-codec']
 
 
 @dataclass(frozen=True)
@@ -203,6 +207,16 @@ def recipe_root(build, *, greedy, gb10, slim=False):
         yield root
 
 
+@contextmanager
+def ignition_root(build):
+    with tempfile.TemporaryDirectory(dir=build) as temp:
+        root = Path(temp)
+        shutil.copytree(build / 'engine/ignition', root / 'ignition', ignore=shutil.ignore_patterns('__pycache__'))
+        subprocess.run(['patch', '-p1', '--forward', '--batch', '--fuzz=0', '--no-backup-if-mismatch',
+                        '--quiet', '-d', str(root), '-i', str(CODEC_PATCH)], check=True, stdin=subprocess.DEVNULL)
+        yield root
+
+
 def prepare(state, build, marker, flags, plan, lock, *, greedy, gb10, slim=False):
     python = stack.install(state, build, plan, lock)
     env = stack.environment(state)
@@ -210,8 +224,8 @@ def prepare(state, build, marker, flags, plan, lock, *, greedy, gb10, slim=False
     mode = 'plan' if plan else 'prepare'
     cmd = [python, '-Bs', stack.ROOT / 'tools/export.py', mode, *flags]
     entries = []
-    with recipe_root(build, greedy=greedy, gb10=gb10, slim=slim) as root:
-        env['PYTHONPATH'] = os.pathsep.join((str(root / 'recipes'), str(build / 'engine')))
+    with recipe_root(build, greedy=greedy, gb10=gb10, slim=slim) as root, ignition_root(build) as ignition:
+        env['PYTHONPATH'] = os.pathsep.join((str(root / 'recipes'), str(ignition), str(build / 'engine')))
         with subprocess.Popen(cmd, cwd=root, env=env, text=True, stdout=subprocess.PIPE,
                               pass_fds=(lock,)) as proc:
             for line in proc.stdout:
@@ -413,6 +427,7 @@ Compare: python3.12 tools/bench.py --case retrieval --label gdp-fast''')
     digest = hashlib.sha256(json.dumps([stack.BUILD_ID, stack.MODEL, flags], sort_keys=True).encode())
     digest.update((stack.ROOT / 'tools/export.py').read_bytes())
     digest.update(patch_digest(greedy=args.greedy, gb10=export.gb10, slim=export.slim))
+    digest.update(CODEC_PATCH.read_bytes())
     for blob in content_digests:
         digest.update(blob)
     if args.greedy:

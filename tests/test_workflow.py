@@ -193,7 +193,7 @@ class Workflow(unittest.TestCase):
             lines = run.stdout.splitlines()
             return next(s.split(' | ')[-1] for s in lines if ' | ' in s), lines[1], lines[-1]
 
-        gdp_marker, _, gdp_serve = preview('gdp')
+        gdp_marker, gdp_export, gdp_serve = preview('gdp')
         sm_marker, sm_export, sm_serve = preview('gdp-sm121')
         fast_marker, fast_export, fast_serve = preview('gdp-fast', SCHEDULER_POLICY='interactive')
 
@@ -201,6 +201,8 @@ class Workflow(unittest.TestCase):
         self.assertIn('--sm121-full-moe', sm_export)
         self.assertNotIn('--lm-head-quantization', sm_export)
         self.assertIn('--lm-head-quantization mxfp8 --draft-vocab-size 65536', fast_export)
+        for export in (gdp_export, sm_export, fast_export):
+            self.assertIn(' --no-gpu-kv-codec', export)
         self.assertIn('--scheduler-policy balanced', gdp_serve)
         self.assertIn('--scheduler-policy interactive', fast_serve)
         self.assertNotIn('--no-mtp-adaptive-verification', sm_serve)

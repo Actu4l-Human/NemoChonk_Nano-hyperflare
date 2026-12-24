@@ -17,6 +17,7 @@ The repository contains zero third-party runtime dependencies for its launcher a
   - `eval.txt` — external evaluation dependencies (`duckdb==1.4.3`, `pillow==13.0.0`) used only by `tools/qualify.py` MMLU/vision suites.
 - `.github/workflows/ci.yml` — Ubuntu Python 3.12 CPU CI (`py_compile`, `unittest`, and all normal/greedy `--dry-run` previews).
 - `contrib/nemochonk-hyperflare.service` — hardened `systemd --user` loopback service unit (`PREPARE=0`, `HF_HUB_OFFLINE=1`).
+- `patches/ignition-no-gpu-kv-codec.diff` — code hunks of hyperflare-inference #1302; `tools/launch.py:ignition_root()` applies it with `patch --fuzz=0` to a temporary Ignition copy for every export, which passes `--no-gpu-kv-codec`. Its bytes are part of every core digest.
 - `tools/`
   - `launch.py` — `.env` parser, `STATE_DIR` ownership/mode (`0700`) and `flock` enforcement, `PROFILES` registry (`control`, `native`, `short`, `draft`, `deep`, `draft-fixed`, `gdp`, `gdp-deep`, `gdp-fixed`, `gdp-aware`, `gdp-sm121`, `gdp-fast`), core digest calculation, `aware` Rust binary patching, `os.execve` server handoff, and `pidfd`-verified `stop`.
   - `stack.py` — `BUILD_ID` hash, Linux `aarch64` + Python 3.12 + GB10 (`12.1`) + CUDA 13.x/CUPTI validation, pinned git fetches, `uv` verification, and `cargo build --release --locked`.
@@ -69,8 +70,8 @@ There is no configured linter, formatter, type checker, or package build step; d
 ## Coding Conventions & Invariants
 
 - **Strict `.env` parsing:** `tools/launch.py:configure()` accepts only the allowlisted keys in `.env.example` as literal `KEY=value` lines (no quotes, variable expansion, or inline comments). When adding a knob, update `configure()`, `.env.example`, `README.md`, and `tests/test_workflow.py` together.
-- **Core cache isolation:** Core marker names (`state / f'core-{digest[:24]}'`) hash `stack.BUILD_ID`, `stack.MODEL`, Ignition export flags, `tools/export.py` bytes, and `recipe_patches.patch_digest(...)`. Any change that alters exported graph semantics must participate in that digest so incompatible cores are never silently reused.
-- **Immutable pinned sources:** Never mutate `$STATE_DIR/build/<BUILD_ID>/recipes` or `engine` in place. Recipe overlays in `tools/recipe_patches.py` and the `gdp-aware` binary build in `tools/launch.py:prepare_aware()` copy source trees into `tempfile.TemporaryDirectory` first and assert exact single-match anchors.
+- **Core cache isolation:** Core marker names (`state / f'core-{digest[:24]}'`) hash `stack.BUILD_ID`, `stack.MODEL`, Ignition export flags, `tools/export.py` bytes, `patches/ignition-no-gpu-kv-codec.diff` bytes, and `recipe_patches.patch_digest(...)`. Any change that alters exported graph semantics must participate in that digest so incompatible cores are never silently reused.
+- **Immutable pinned sources:** Never mutate `$STATE_DIR/build/<BUILD_ID>/recipes` or `engine` in place. Recipe overlays in `tools/recipe_patches.py`, the Ignition codec patch in `tools/launch.py:ignition_root()`, and the `gdp-aware` binary build in `tools/launch.py:prepare_aware()` copy source trees into `tempfile.TemporaryDirectory` first and refuse inexact matches.
 - **Process & state safety:**
   - `STATE_DIR` must be an absolute, non-symlink directory owned by `os.getuid()` with mode `0o700`, and empty on first initialization (guarded by `server.lock`).
   - `stop()` verifies `/proc/<pid>/exe` and `/proc/<pid>/fd/<lock>` via `os.pidfd_open` before sending `SIGTERM` — never weaken this check to raw PID signaling.

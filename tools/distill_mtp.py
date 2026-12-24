@@ -211,7 +211,8 @@ def validate_overlay(path):
     }
 
 
-def distill_on_gpu(output, *, include_gkv=True, steps=160, lr_gkv=1.5e-3, lr_mtp=8e-5, seq_len=160, top_k_kd=64):
+def distill_on_gpu(output, *, include_gkv=True, steps=160, lr_gkv=1.5e-3, lr_mtp=8e-5, seq_len=160, top_k_kd=64,
+                   snapshot=None, eval_only=False):
     """Capture real 40-block Heretic target hidden/donor-KV states and distill an MTP overlay."""
     import torch
     import torch.nn.functional as F
@@ -228,15 +229,15 @@ def distill_on_gpu(output, *, include_gkv=True, steps=160, lr_gkv=1.5e-3, lr_mtp
         inspect_mistral5_checkpoint,
     )
 
-    dest = Path(output)
-    if dest.exists():
+    dest = None if eval_only else Path(output)
+    if dest is not None and dest.exists():
         raise FileExistsError(f'Refusing to overwrite existing overlay: {dest}')
 
     state = resolve_state_dir()
-    snap = (state / 'hf/hub' / f"models--{stack.MODEL['repository'].replace('/', '--')}"
-            / 'snapshots' / stack.MODEL['revision'])
+    repository, revision = snapshot or (stack.MODEL['repository'], stack.MODEL['revision'])
+    snap = state / 'hf/hub' / f"models--{repository.replace('/', '--')}" / 'snapshots' / revision
     if not snap.is_dir():
-        raise RuntimeError(f'Cached Heretic snapshot not found: {snap}')
+        raise RuntimeError(f'Cached snapshot not found: {snap}')
 
     # Approximate tokenization: greedy longest match over the Tekken vocabulary, not the real BPE merges.
     tekken = json.loads((snap / 'tekken.json').read_text(encoding='utf-8'))
@@ -506,6 +507,10 @@ def distill_on_gpu(output, *, include_gkv=True, steps=160, lr_gkv=1.5e-3, lr_mtp
           f'val_kl={base_val_kl:.4f} top1={base_val_t1:.3f} top4={base_val_t4:.3f}', flush=True)
     if base_val_t1 < 0.25:
         raise RuntimeError(f'Stock MTP step-0 top-1 agreement ({base_val_t1:.3f}) unexpectedly low; aborting')
+    if eval_only:
+        return {'repository': repository, 'revision': revision, 'sequences': len(sequences), 'seq_len': seq_len,
+                'train_kl': base_tr_kl, 'train_top1': base_tr_t1,
+                'val_kl': base_val_kl, 'val_top1': base_val_t1, 'val_top4': base_val_t4}
 
     groups = [{'params': list(params_mtp.values()), 'lr': lr_mtp, 'weight_decay': 0.0}]
     if params_gkv:
@@ -586,9 +591,17 @@ def main():
     p_fit.add_argument('--steps', type=int, default=160)
     p_fit.add_argument('--seq-len', type=int, default=160)
 
+    p_probe = sub.add_parser('probe', help='Experimental: stock depth-1 MTP agreement with the 40-block target on '
+                             'a cached checkpoint (same corpus and teacher as distill); no training or output file')
+    p_probe.add_argument('--repository', required=True)
+    p_probe.add_argument('--revision', required=True)
+    p_probe.add_argument('--seq-len', type=int, default=160)
+
     args = parser.parse_args()
     if args.cmd == 'validate':
         info = validate_overlay(args.path)
+    elif args.cmd == 'probe':
+        info = distill_on_gpu(None, seq_len=args.seq_len, snapshot=(args.repository, args.revision), eval_only=True)
     else:
         info = distill_on_gpu(
             args.output,

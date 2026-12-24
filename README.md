@@ -79,6 +79,7 @@ Select a profile via `--profile <name>` on `./start.sh` / `./scripts/prepare.sh`
 | `gdp-aware` | `GDP` | 3 | `aware` | Experimental: reuses `GDP` core with a separate patched `flare` binary (`mtp_adaptive_verification_alpha = "2:1,4:0.75"`) |
 | `gdp-sm121` | `GDP_SM121` | 3 | `adaptive` | Experimental GB10 overlay: `--sm121-full-moe` (all 48 SMs on GB10 TP=1) |
 
+- **All 48 SMs for every core:** On R580 drivers the pinned Ignition reserves 8 of GB10's 48 SMs for a GPU KV-cache codec at export, and b12x then tunes every kernel for 40 SMs. Serving never enables GPU KV compression, so every export passes `--no-gpu-kv-codec` from the still-open [hyperflare-inference #1302](https://github.com/NVIDIA/hyperflare-inference/pull/1302), applied from `patches/ignition-no-gpu-kv-codec.diff` to a temporary copy of Ignition. On `gdp-fast` this raised prefill from 5,259 to 5,695 tok/s at 32K (+8.3%) and from 5,160 to 5,504 tok/s at 128K (+6.7%), 3 runs each with no overlap. Decode stayed within run-to-run noise at 1 to 16 clients over 5 rounds. Teacher-forced drift against lossless `draft-fast` stayed in the `gdp-fast` band: mean KL 0.0112 against 0.0105, with 52 of 57 prompts above the 0.0073 rerun floor in both. The text and vision checks scored 33/35 and 16/16, against 34/35 and 14/16 for the old core. Cores exported before this change no longer match; run `./scripts/prepare.sh --profile <name>` once per profile you use. Receipts: `receipts/codec-20261224-045555/`.
 - **Diagnostic greedy core:** Passing `--greedy` to `./start.sh` or `./scripts/prepare.sh` exports a separate `top_k=1` core via an isolated temporary recipe overlay without modifying the normal sampled core.
 - **Server-wide thinking budget:** Passing `--thinking-budget N` (`0..32768`, overriding `THINKING_BUDGET`) to `./start.sh` configures `thinking_token_budget` in `config.toml` so reasoning traces exceeding `N` tokens force `[/THINK]` and leave headroom for the final answer within `max_tokens`.
 - **Vision slots & kernel search effort:** `--image-concurrency N` (`1..4`, overriding `IMAGE_CONCURRENCY`) controls active Pixtral vision slots in the exported core; `--autotune-effort {off,default,audit}` (overriding `AUTOTUNE_EFFORT`) selects Ignition's kernel search effort.
@@ -206,6 +207,15 @@ Accuracy checks with one seed cannot separate small profile differences from sam
 
 `draft-slim-head` is indistinguishable from a rerun of the reference. `gdp-fast` adds a small, consistent drift: about 0.002 nats per token and 1 point of top-1 agreement beyond the floor, with more drift on MMLU-Pro than on the short text checks. The KL treats probability outside the candidate set as one bucket, so it is a lower bound. A core's own top token fell outside the candidate set at no more than 2 of 4,995 positions. Prompt logprobs (`--prompt-logprobs`) would score whole prompts in one request, but the Mistral 5 recipe does not support them in Hyperflare v0.7.10.
 
+### Tried on GB10 and not adopted
+
+Measured on the 48-SM `gdp-fast` core with the same 5-round A/B, prefill, quality and drift runs. Receipts: `receipts/codec-20261224-045555/`.
+
+- **MXFP8 draft head** (`--draft-head-quantization mxfp8`): 2.03 tokens per verify step at 1 client against 2.00 with NVFP4, and total output 10 to 15% lower at 8 and 16 clients. A published +12 to 22% from this switch did not reproduce. Draft heads change proposals only, so outputs are unchanged.
+- **Pin bump** to Hyperflare v0.7.11, recipes `99bb1183` and FlashInfer `a6abb9fe`: prefill was within 0.4 points of the current pins, decode was within noise, and drift was in the same band (mean KL 0.0108 against 0.0112). It also needs a re-anchored recipe patch set. The bump, with that patch set, is on the `pin-bump` branch.
+- **Upstream lossless BF12 LM head** (recipes #552, bumped pins only), in place of MXFP8 on `gdp-fast`: mean KL fell from 0.0108 to 0.0097 against the 0.0073 floor, and top-1 agreement rose from 95.99% to 96.71%. GPU time per verify round rose 6.2% at batch 1 and 2.1% at batch 16 (3 of 3 rounds each). `draft-slim-head` stays the lossless-head option on the current pins.
+- **MTP retraining for Heretic:** `tools/distill_mtp.py probe` measured stock depth-1 MTP agreement with the 40-block target at 75.2% top-1 on Heretic and 75.0% on the Preview base, with the same corpus and code (16 sequences of 160 tokens). The Heretic edits did not decouple the draft head, so there is no Heretic-specific gap to retrain away.
+
 ### Quality, Vision, MMLU-Pro, and Long-Context Qualification
 
 Prepare evaluation dependencies and datasets outside the serving environment once:
@@ -270,6 +280,8 @@ python3.12 -m unittest discover -s tests -v
 ├── .env.example                 # Literal KEY=value configuration template
 ├── .github/workflows/ci.yml     # Ubuntu Python 3.12 CPU unit tests & dry-run launch checks
 ├── contrib/                     # Hardened systemd --user loopback service unit template
+├── patches/
+│   └── ignition-no-gpu-kv-codec.diff  # hyperflare-inference #1302, applied to a temp copy of Ignition per export
 ├── start.sh                     # Wrapper: python3.12 -EBs tools/launch.py start "$@"
 ├── stop.sh                      # Wrapper: python3.12 -EBs tools/launch.py stop "$@"
 ├── scripts/
