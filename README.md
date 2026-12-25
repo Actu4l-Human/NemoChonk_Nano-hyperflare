@@ -62,7 +62,8 @@ Select a profile via `--profile <name>` on `./start.sh` / `./scripts/prepare.sh`
 
 | Profile | Core family | Max MTP drafts | Verification | Export & kernel details |
 |---|---|---:|---|---|
-| `gdp-fast` (default) | `GDP_FAST` | 3 | `adaptive` | Recommended GB10 speed & memory profile: `--sm121-full-moe` + MXFP8 target GDP & `--lm-head-quantization mxfp8` + `--draft-vocab-size 65536` NVFP4 draft shortlist (lossy GDP & LM head) |
+| `gdp-fast-packed` (default) | `GDP_FAST_PACKED` | 3 | `adaptive` | Recommended GB10 speed & memory profile: `gdp-fast` + `--packed-prefill`, which prefills several text prompts of up to 512 tokens each in one pass. Against `gdp-fast`, first tokens arrive 29% sooner at 16 clients and concurrent one-token scoring requests finish about 1.5 times faster, with no measurable change in total output. A 3,866-token prompt waited 8% longer for its first token at 16 clients, and the core loads 0.7 GiB more ([results](#packed-and-mixed-prefill)). It does not take `MTP_LOCAL_WINDOW`. |
+| `gdp-fast` | `GDP_FAST` | 3 | `adaptive` | `gdp-fast-packed` without `--packed-prefill`: `--sm121-full-moe` + MXFP8 target GDP & `--lm-head-quantization mxfp8` + `--draft-vocab-size 65536` NVFP4 draft shortlist (lossy GDP & LM head) |
 | `draft-slim-head` | `DRAFT_SLIM_HEAD` | 3 | `adaptive` | Lossless-target profile on the `pin-bump` branch: `draft-fast` + upstream `--lm-head-quantization bf12` (recipes #552, bit-exact BF12 + CSR LM head). Not yet benchmarked against `draft-fast` on these pins. |
 | `draft-fast` | `DRAFT_FAST` | 3 | `adaptive` | Lossless-target profile without slim layouts: original target weights + `--sm121-full-moe` + `--draft-vocab-size 65536` NVFP4 draft shortlist. The target still verifies against all 262,144 tokens. |
 | `draft` | `DRAFT` | 3 | `adaptive` | Original target weights with `--draft-head-quantization nvfp4` (7-draft export capacity) |
@@ -80,6 +81,7 @@ Select a profile via `--profile <name>` on `./start.sh` / `./scripts/prepare.sh`
 | `gdp-sm121` | `GDP_SM121` | 3 | `adaptive` | Experimental GB10 overlay: `--sm121-full-moe` (all 48 SMs on GB10 TP=1) |
 
 - **All 48 SMs for every core:** On R580 drivers the pinned Ignition reserves 8 of GB10's 48 SMs for a GPU KV-cache codec at export, and b12x then tunes every kernel for 40 SMs. Serving never enables GPU KV compression, so every export passes `--no-gpu-kv-codec` from the still-open [hyperflare-inference #1302](https://github.com/NVIDIA/hyperflare-inference/pull/1302), applied from `patches/ignition-no-gpu-kv-codec.diff` to a temporary copy of Ignition. On `gdp-fast` this raised prefill from 5,259 to 5,695 tok/s at 32K (+8.3%) and from 5,160 to 5,504 tok/s at 128K (+6.7%), 3 runs each with no overlap. Decode stayed within run-to-run noise at 1 to 16 clients over 5 rounds. Teacher-forced drift against lossless `draft-fast` stayed in the `gdp-fast` band: mean KL 0.0112 against 0.0105, with 52 of 57 prompts above the 0.0073 rerun floor in both. The text and vision checks scored 33/35 and 16/16, against 34/35 and 14/16 for the old core. Cores exported before this change no longer match; run `./scripts/prepare.sh --profile <name>` once per profile you use. Receipts: `receipts/codec-20261224-045555/`.
+- **Default profile:** `gdp-fast-packed` replaced `gdp-fast` as the default. It adds `--packed-prefill` to the `gdp-fast` export, so an existing install exports one more core on its next `./start.sh`. With `PREPARE=0`, run `./scripts/prepare.sh` once first. Set `FLARE_PROFILE=gdp-fast` to keep the earlier core, for example with `MTP_LOCAL_WINDOW`, which packed prefill does not take.
 - **Diagnostic greedy core:** Passing `--greedy` to `./start.sh` or `./scripts/prepare.sh` exports a separate `top_k=1` core via an isolated temporary recipe overlay without modifying the normal sampled core.
 - **Server-wide thinking budget:** Passing `--thinking-budget N` (`0..32768`, overriding `THINKING_BUDGET`) to `./start.sh` configures `thinking_token_budget` in `config.toml` so reasoning traces exceeding `N` tokens force `[/THINK]` and leave headroom for the final answer within `max_tokens`.
 - **Vision slots & kernel search effort:** `--image-concurrency N` (`1..4`, overriding `IMAGE_CONCURRENCY`) controls active Pixtral vision slots in the exported core; `--autotune-effort {off,default,audit}` (overriding `AUTOTUNE_EFFORT`) selects Ignition's kernel search effort.
@@ -91,7 +93,7 @@ Select a profile via `--profile <name>` on `./start.sh` / `./scripts/prepare.sh`
 
 | Variable | Default | Allowed values / notes |
 |---|---|---|
-| `FLARE_PROFILE` | `gdp-fast` | Any profile in the table above (`draft` keeps original unquantized target weights; `control` is stock reference) |
+| `FLARE_PROFILE` | `gdp-fast-packed` | Any profile in the table above (`gdp-fast` is the same export without `--packed-prefill`; `draft` keeps original unquantized target weights; `control` is stock reference) |
 | `PORT` | `8888` | `1..65535` (binds strictly to `127.0.0.1` with `--no-advertise`) |
 | `PARALLEL` | `16` | `1..16` concurrent requests (`--max-concurrency`). `1..4` share a 4-slot core; higher values export a core with that many slots. On GB10, 16 slots raised total output at 16 clients from 98.5 to 156.5 tok/s with no measurable change at 1 to 4 clients (5 rounds, `tools/bench_load.py`). Each request then decodes at about 12 tok/s. |
 | `IMAGE_CONCURRENCY` | `2` | `1..4` active Pixtral vision slots (`--image-concurrency`). Changing this setting requires a separate export. |
@@ -120,23 +122,23 @@ All evaluation tools target a running loopback Flare server (default `--port 888
 
 ```bash
 # Serial native chat latency, decode tok/s, and MTP draft acceptance (arithmetic | retrieval | json | code)
-python3.12 tools/bench.py --case retrieval --label gdp-fast --receipt .work/bench-gdp-fast.json
+python3.12 tools/bench.py --case retrieval --label gdp-fast-packed --receipt .work/bench-gdp-fast-packed.json
 
 # Warm prefix-cache benchmark (reuses one cache_salt across warmup + measured runs)
 python3.12 tools/bench.py --case json --repeat-prefix --warmup 1 --runs 5 --receipt .work/bench-cached.json
 
 # Closed-loop concurrent client load (1, 2, 4, 8 or 16 clients x 4 cases each; rejects prompt cache hits)
-python3.12 tools/bench_load.py --clients 4 --label gdp-fast --receipt .work/load-c4.json
+python3.12 tools/bench_load.py --clients 4 --label gdp-fast-packed --receipt .work/load-c4.json
 
 # Shared-system-prompt prefix checkpointing benchmark (1 cold seed + distinct warm queries at c=1, 2, or 4)
-python3.12 tools/bench_prefix.py --concurrency 4 --warm-queries 16 --label gdp-fast --receipt .work/prefix-c4.json
+python3.12 tools/bench_prefix.py --concurrency 4 --warm-queries 16 --label gdp-fast-packed --receipt .work/prefix-c4.json
 
 # Multi-turn reuse when the client drops earlier reasoning, with 8 unrelated 8K requests between turns
 python3.12 tools/bench_multiturn.py --conversations 6 --turns 3 --cold 8 --receipt .work/multiturn.json
 
 # The bench_load tasks against any OpenAI-compatible server, scored from streaming and usage only
 python3.12 tools/bench_openai.py --url http://127.0.0.1:8888 --model NemoChonk-Nano-95B-A7B-Heretic \
-	--clients 1 4 16 --round 0 --label gdp-fast --receipt .work/openai-gdp-fast.json
+	--clients 1 4 16 --round 0 --label gdp-fast-packed --receipt .work/openai-gdp-fast-packed.json
 ```
 
 ### Comparison with Alzeo on the same weights
@@ -163,7 +165,7 @@ Nsight Systems traces of one client (3 requests of 256 tokens, CUDA graphs trace
 
 We have not inspected Alzeo's weight formats, so the causes below are inferred from kernel timings and names. A device memory copy on this GB10 moves 230 GB/s, so reading the GDP projection as BF16 takes at least 490 µs per call. Alzeo's kernel for it takes 352 µs, which is consistent with reading a smaller encoding than BF16. Its LM head time is spent in a kernel named `screen_bits`, which suggests a low-bit screening pass rather than a full BF16 pass. The checkpoint's `params.json` declares FP8 E4M3 weights with 32-element blocks and UE8M0 scales (MXFP8) for its projections, which is the format `gdp-fast` uses. Alzeo verified 2.22 tokens per step in this trace against 2.42 for Flare. Fewer tokens per step would touch fewer experts, which may explain part of the expert gap. Per token, the traced steps cost 16.8 ms in Alzeo and 20.9 ms in `draft-slim-head`.
 
-The default `gdp-fast` profile, traced the same way, does less GPU work per verify step than Alzeo: 36.0 against 37.3 ms. MXFP8 halves the bytes of the GDP projection (7.7 ms per step) and of the LM head (3.4 ms against 2.5 ms for Alzeo's `screen_bits`). Its decode gap is tokens per step: 1.93 against 2.22 in this trace. A low-bit LM head screen could save at most 0.9 ms of the 36 ms step, and it would change the temperature-1 distribution, so we did not build one.
+`gdp-fast`, traced the same way, does less GPU work per verify step than Alzeo: 36.0 against 37.3 ms. MXFP8 halves the bytes of the GDP projection (7.7 ms per step) and of the LM head (3.4 ms against 2.5 ms for Alzeo's `screen_bits`). Its decode gap is tokens per step: 1.93 against 2.22 in this trace. A low-bit LM head screen could save at most 0.9 ms of the 36 ms step, and it would change the temperature-1 distribution, so we did not build one.
 
 In the earlier v0.7.10 A/B, `gdp-fast` accepted as many tokens per full-width round as `draft-fast` at 1 client (2.22 against 2.28), but verified only one draft token in 31% of its rounds, against 4% for `draft-fast`. We built two runtimes that make Helios's survival forecast more optimistic up to batch 4 (exponent 0.5 or 0.75 instead of 1, same core) and ran 5 rotated rounds at 1 to 16 clients. Both nearly removed the narrow rounds at 1 client, but tokens per round did not rise (2.15 and 2.26 against 2.24), and tokens per GPU second moved -10.6 to +10.7% between paired rounds with no consistent sign at 1, 2 or 4 clients. The stock forecast stays, and neither runtime ships. The fixed-width profiles (`draft-fixed`, `gdp-fixed`) do not start on the default 16-slot cores: Flare reports `rank 0 lacks speculative graph for batch 16 within selected generation geometry`.
 
@@ -188,7 +190,7 @@ The 64-row grouping replaced a row-major layout. In batch-1 traces it cut the LM
 
 The previous-layout column comes from an earlier run against its own `draft-fast` baseline. At 8 requests the batch mix varies between runs (`draft-fast` took 82.8 ms per round in the earlier run and 92.5 ms in this one). `draft-slim-all` was slower at 8 requests in 2 of 3 earlier rounds and faster in all 3 rounds here, so it stays experimental until another run confirms it. `gdp-fast` (lossy) took 37.6 ms per round at 1 request in the earlier run.
 
-At 1 client, median per-request decode speed was 49.3 tok/s for `draft-fast`, 50.5 for `draft-slim-head` and 51.7 for `draft-slim-all`. End-to-end totals at 2 to 16 clients moved with the varying output lengths and were not consistent in every round. On the engine-neutral text and vision checks with one seed, `draft-fast` scored 34/35 and 15/16, `draft-slim-head` 34/35 and 16/16, and `draft-slim-all` 34/35 and 15/16. The teacher-forced comparison under [Drift from the original target weights](#drift-from-the-original-target-weights) is the sharper check: `draft-slim-head` matches a rerun of the reference. `gdp-fast` stays the default because MXFP8 halves its GDP and LM head bytes, at the measured cost of about 0.002 nats per token.
+At 1 client, median per-request decode speed was 49.3 tok/s for `draft-fast`, 50.5 for `draft-slim-head` and 51.7 for `draft-slim-all`. End-to-end totals at 2 to 16 clients moved with the varying output lengths and were not consistent in every round. On the engine-neutral text and vision checks with one seed, `draft-fast` scored 34/35 and 15/16, `draft-slim-head` 34/35 and 16/16, and `draft-slim-all` 34/35 and 15/16. The teacher-forced comparison under [Drift from the original target weights](#drift-from-the-original-target-weights) is the sharper check: `draft-slim-head` matches a rerun of the reference. The default keeps the `gdp-fast` weight formats because MXFP8 halves the GDP and LM head bytes, at the measured cost of about 0.002 nats per token.
 
 The 12-bit GDP kernel has no headroom left on GB10. At 4 rows it takes 435 µs per call, which reads the planes at 195 GB/s. A kernel that only reads the same tiled planes and sums them reaches 197 to 199 GB/s, with byte or 32-bit loads and with K split 1 to 8 ways, and the same layout read at BF16 width reaches 207 GB/s. The 230 GB/s device copy rate counts a read and a write, so it is not a reachable target for a read-only GEMV. Replacing the padded 16-row `tl.dot` with per-row multiplies and sums was slower: 615 against 435 µs at 4 rows.
 
@@ -208,6 +210,48 @@ Accuracy checks with one seed cannot separate small profile differences from sam
 
 `draft-slim-head` is indistinguishable from a rerun of the reference. `gdp-fast` adds a small, consistent drift: about 0.002 nats per token and 1 point of top-1 agreement beyond the floor, with more drift on MMLU-Pro than on the short text checks. The KL treats probability outside the candidate set as one bucket, so it is a lower bound. A core's own top token fell outside the candidate set at no more than 2 of 4,995 positions. Prompt logprobs (`--prompt-logprobs`) would score whole prompts in one request, but the Mistral 5 recipe does not support them in Hyperflare v0.7.10.
 
+### Packed and mixed prefill
+
+The pinned Mistral 5 recipe has two export options that change how short prompts are prefilled. `--packed-prefill` puts several text prompts of up to 512 tokens each into one prefill pass. `--mixed-prefill` runs one text prompt of up to 1,024 tokens as a lane in the same pass as the decode lanes, so decoding does not stop for it. Upstream lists both as unqualified on SM121. We exported `gdp-fast` with each option and with both. `gdp-fast-packed` is the core with `--packed-prefill`, and it is the default profile. The two cores with `--mixed-prefill` are not offered as profiles.
+
+**Both cores exported with `--mixed-prefill` answered image prompts wrongly.** On the 16 vision checks, freshly started servers scored 5/16 with `--mixed-prefill` and 9/16 with both options, against 15/16 for `gdp-fast` and for `gdp-fast-packed`. A second pass on the same servers, after the text checks, scored 2/16 and 4/16 against 16/16 and 15/16, and 3 replies of the 4/16 pass hit the length limit. Over three passes each, the `--mixed-prefill` core got 12 of 48 right and `gdp-fast` 46 of 48.
+
+The cause is in Flare's scheduler. The recipe builds mixed graphs without vision inputs, and Flare v0.7.11 still places image prompts in them ([hyperflare-inference #1407](https://github.com/NVIDIA/hyperflare-inference/pull/1407), open). We sent the 16 image prompts one at a time to an idle server and read the graph counters after each reply. On the `--mixed-prefill` core 13 prompts were prefilled in a mixed pass and 10 of those were answered wrongly. The other 3 ran an ordinary prefill pass and were right. `gdp-fast` ran all 16 in ordinary passes and got all 16 right. The stock recipe has the same defect. A core exported from it with the `gdp` flags and `--mixed-prefill`, without our GB10 patches, prefilled 9 of the 16 prompts in a mixed pass and got 8 of those wrong, and its 7 prompts in ordinary passes were right. With 4 image requests at once the two cores scored 2/16 and 3/16.
+
+Packed prefill does not have this defect, because the scheduler admits only text prompts to a packed pass. With 4 image requests at once, `gdp-fast-packed` scored 133 of 144 against 138 of 144 for `gdp-fast` over 9 passes. That gap is within chance (one-sided Fisher exact p = 0.16), and the test would have flagged 15 misses or more against the 6 on `gdp-fast`. Solid-color images, mostly answered "White" or "Black", made up 10 of the 11 misses on `gdp-fast-packed` and 5 of the 6 on `gdp-fast`. Every pass on both cores ran 16 to 18 prefill passes for its 16 image prompts, which fits the text-only rule. With the 35 text checks running alongside, both cores scored 31 of 32 on the images.
+
+For text, we ran 6 rotated rounds of `tools/bench_openai.py` at 1, 4 and 16 clients after one untimed round, with `gdp-fast` served twice in every round. Each cell pairs a core with the mean of the two `gdp-fast` visits in its round and gives the median change and the number of rounds with that sign.
+
+| | `gdp-fast-packed` | `--mixed-prefill` | Both options |
+|---|---:|---:|---:|
+| Median first-token time at 16 clients (`gdp-fast`: 738 and 754 ms) | 527 ms, -29%, lower in 6/6 | 726 ms, -9%, lower in 4/6 | 591 ms, -18%, lower in 5/6 |
+| The same for the three prompts of 39 to 109 tokens | -26%, lower in 6/6 | -11%, lower in 5/6 | -16%, lower in 6/6 |
+| The same for the 3,866-token prompt | +8%, higher in 6/6 | +3%, higher in 4/6 | +1%, higher in 3/6 |
+| Per-request decode speed at 16 clients | +5.9%, higher in 6/6 | -1.1%, higher in 2/6 | 0.0%, higher in 3/6 |
+| Total output at 16 clients | -5.3%, higher in 2/6 | -1.3%, higher in 3/6 | +2.6%, higher in 4/6 |
+| Total output at 4 clients | -0.5%, higher in 3/6 | -4.0%, higher in 0/6 | -0.3%, higher in 3/6 |
+| Output while every client is active, 16 clients | +4.0%, higher in 4/6 | -7.0%, higher in 1/6 | -0.7%, higher in 3/6 |
+| Output while every client is active, 4 clients | -5.3%, higher in 1/6 | -2.4%, higher in 2/6 | -2.7%, higher in 3/6 |
+| Median first-token time at 1 client (`gdp-fast`: 159 ms) | 157 ms | 212 ms, +21%, higher in 5/6 | 158 ms |
+
+Total output cannot separate these cores from `gdp-fast`. The second `gdp-fast` visit differed from the first by -1.8 to +22% at 16 clients, because one long reply at the end of a level sets its wall time, so a change of 5% either way would not show in 6 rounds. The rows for output while every client is active leave that tail out: they count tokens from the last client's first request to the first client's last reply. The only total-output change with one sign in every round is `--mixed-prefill` at 4 clients. Answers were right in 489 and 492 of 504 requests on `gdp-fast`, and in 493, 492 and 497 on the three cores.
+
+Packing pays when several short prompts wait at once:
+
+| | `gdp-fast` | `gdp-fast-packed` | `--mixed-prefill` | Both options |
+|---|---:|---:|---:|---:|
+| One-token scoring requests per second from 4 clients (prompts of 31 to 565 tokens, each prefilled in full) | 6.62 to 6.66, 3 runs | 10.06 and 10.32 | 6.60 | 8.26 |
+| The same while 4 chats decode | 4.47 to 4.52, 3 runs | 6.66 and 6.81 | 5.55 | 7.31 |
+| 16 warm queries from 4 clients on a 15K-token shared prompt, median of 10 bursts (s) | 4.84 and 4.86 | 4.50 | 5.06 | 4.42 |
+
+In the second scoring run the 4 background chats generated 41.2 tok/s on `gdp-fast-packed` against 35.6 on `gdp-fast`. In the bursts each warm query's prefill took 92 ms on the two packing cores against 69 ms, because several queries share one pass. Flare's saved graph timings at the end of these runs put one packed pass over 16 prompts of up to 128 tokens each at 251 to 272 ms, and one ordinary pass for a single prompt of up to 256 tokens at 131 to 139 ms. Packing costs a long prompt some waiting at 16 clients: the 3,866-token prompt got its first token 8% later on `gdp-fast-packed`, in 6 of 6 rounds. Long prefill on an idle server is unchanged: 5,494 against 5,483 tok/s at 32K and 5,446 against 5,407 tok/s at 128K, medians of 3 alternating runs. The packed core has 8 more graphs and loads 60.2 GiB against 59.5 GiB, medians of 7 starts each.
+
+We found no difference in next-token distributions. Each core scored 1,000 positions of the drift check (prompts of 31 to 565 tokens) with a fresh `cache_salt` per request, so every prompt was prefilled in full. Packed passes carried 2.1 to 2.4 prompts each, and under load the `--mixed-prefill` core ran 1,095 mixed passes and 3 ordinary prefill passes for its 1,000 scored prompts. Mean KL against `gdp-fast` was 0.0082 to 0.0091 nats per token for the three cores, and 0.0079 to 0.0094 for three reruns of `gdp-fast` itself, one run each. A second run at other positions gave 0.0104 and 0.0105 for `gdp-fast-packed` against 0.0109 for a rerun of `gdp-fast`. The check scores only the first token after a prefill.
+
+We found no difference in reply lengths at 1 client. In the timed rounds and in two follow-up runs of 30 and 90 same-seed pairs, replies of 600 tokens or more looked more frequent on `gdp-fast-packed` (9 against 3 in the 120 pairs). We then sent one code prompt with the same seeds to both cores, one request at a time, for 600 more pairs in four alternating visits per core. In those, 23 replies on `gdp-fast-packed` and 25 on `gdp-fast` ran to 600 tokens or more. The test would have flagged 39 or more on `gdp-fast-packed`, about 1.5 times the `gdp-fast` rate. The median reply was 299 tokens on both, and the mean reply was 1.9% shorter on `gdp-fast-packed` (95% bootstrap interval -8.0% to +4.7%). All 720 pairs together give 32 against 28 (one-sided Fisher exact p = 0.35). No packed pass runs at 1 client: every request had a prefill pass of its own.
+
+The timed rounds kept Flare's saved scheduler timings. In two rounds with `SCHEDULER_COST_CACHE=0`, scheduler discovery runs took 7 to 8% of graph execution time on the two cores with `--mixed-prefill` and 3 to 6% on `gdp-fast-packed`, against 1.7 to 1.9% on `gdp-fast`. With saved timings the `--mixed-prefill` core still spent 1.6 to 2.3% in every timed visit, so part of its deficit may fade on a longer-lived server. Receipts: `receipts/prefill-20261224-182203/`.
+
 ### Tried on GB10 and not adopted
 
 Measured on the 48-SM `gdp-fast` core with the same 5-round A/B, prefill, quality and drift runs. Receipts: `receipts/codec-20261224-045555/`.
@@ -216,6 +260,7 @@ Measured on the 48-SM `gdp-fast` core with the same 5-round A/B, prefill, qualit
 - **Pin bump** to Hyperflare v0.7.11, recipes `99bb1183` and FlashInfer `a6abb9fe`: prefill was within 0.4 points of the current pins, decode was within noise, and drift was in the same band (mean KL 0.0108 against 0.0112). It also needs a re-anchored recipe patch set. The bump, with that patch set, is on the `pin-bump` branch.
 - **Upstream lossless BF12 LM head** (recipes #552, bumped pins only), in place of MXFP8 on `gdp-fast`: mean KL fell from 0.0108 to 0.0097 against the 0.0073 floor, and top-1 agreement rose from 95.99% to 96.71%. GPU time per verify round rose 6.2% at batch 1 and 2.1% at batch 16 (3 of 3 rounds each). `draft-slim-head` stays the lossless-head option on the current pins.
 - **MTP retraining for Heretic:** `tools/distill_mtp.py probe` measured stock depth-1 MTP agreement with the 40-block target at 75.2% top-1 on Heretic and 75.0% on the Preview base, with the same corpus and code (16 sequences of 160 tokens). The Heretic edits did not decouple the draft head, so there is no Heretic-specific gap to retrain away.
+- **Mixed prefill** (`--mixed-prefill`): both cores exported with it answered image prompts wrongly, because Flare v0.7.11 can prefill an image prompt in a mixed graph that has no vision inputs ([hyperflare-inference #1407](https://github.com/NVIDIA/hyperflare-inference/pull/1407), open). Total output at 4 clients was also 4% lower in all 6 rounds. Measure it again once a pinned release has the fix ([results](#packed-and-mixed-prefill)).
 
 ### Quality, Vision, MMLU-Pro, and Long-Context Qualification
 
@@ -234,18 +279,18 @@ With `./start.sh` running, score individual or combined suites:
 
 ```bash
 # Combined quality suite: 168 MMLU-Pro items + 35 deterministic text checks + 16 vision probes
-python3.12 tools/qualify.py quality --label gdp-fast --receipt .work/quality.jsonl
+python3.12 tools/qualify.py quality --label gdp-fast-packed --receipt .work/quality.jsonl
 
 # Individual suites: text | vision | mmlu
-python3.12 tools/qualify.py text --label gdp-fast --receipt .work/text.jsonl
-python3.12 tools/qualify.py vision --label gdp-fast --receipt .work/vision.jsonl
-python3.12 tools/qualify.py mmlu --label gdp-fast --holdout --max-tokens 16384 --receipt .work/mmlu-holdout.jsonl
+python3.12 tools/qualify.py text --label gdp-fast-packed --receipt .work/text.jsonl
+python3.12 tools/qualify.py vision --label gdp-fast-packed --receipt .work/vision.jsonl
+python3.12 tools/qualify.py mmlu --label gdp-fast-packed --holdout --max-tokens 16384 --receipt .work/mmlu-holdout.jsonl
 
 # Retry only length-truncated rows from a 4096-token MMLU baseline with matching label, workers, and seed
-python3.12 tools/qualify.py mmlu --label gdp-fast --retry-capped .work/quality.jsonl --max-tokens 8192 --receipt .work/mmlu-retry.jsonl
+python3.12 tools/qualify.py mmlu --label gdp-fast-packed --retry-capped .work/quality.jsonl --max-tokens 8192 --receipt .work/mmlu-retry.jsonl
 
 # Proportional per-request thinking budget (87.5% of max_tokens) + automatic 16K retry on finish_reason=length
-python3.12 tools/qualify.py mmlu --label gdp-fast --holdout --auto-thinking-budget --auto-retry-max-tokens 16384 --receipt .work/mmlu-policy.jsonl
+python3.12 tools/qualify.py mmlu --label gdp-fast-packed --holdout --auto-thinking-budget --auto-retry-max-tokens 16384 --receipt .work/mmlu-policy.jsonl
 
 # Loopback HTTP gateway: retries non-streaming length truncations once at 16384 tokens (add --auto-budget for a proportional thinking budget)
 python3.12 tools/reasoning_policy.py --upstream-port 8888 --port 8889

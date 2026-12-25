@@ -62,6 +62,11 @@ DRAFT_SLIM = Export(7, (*DRAFT_FAST.extra, '--gdp-quantization', 'slim12'), gb10
 # Lossless BF12 + CSR LM head from upstream recipes (#552), in place of the retired slim12 head.
 DRAFT_SLIM_HEAD = Export(7, (*DRAFT_FAST.extra, '--lm-head-quantization', 'bf12'), gb10=True)
 DRAFT_SLIM_ALL = Export(7, (*DRAFT_SLIM.extra, '--lm-head-quantization', 'bf12'), gb10=True, slim=True)
+# --packed-prefill (unqualified on SM121 upstream) prefills several short text prompts in one pass:
+# first-token time at 16 clients fell 29% and one-token scoring ran 1.5x faster, with no measurable
+# change in total output. --mixed-prefill is not offered: Flare v0.7.11 can prefill an image prompt in
+# a mixed graph, which has no vision inputs (hyperflare-inference #1407).
+GDP_FAST_PACKED = Export(7, (*GDP_FAST.extra, '--packed-prefill'), gb10=True)
 PROFILES = {
     'control': Profile(CONTROL, 3), 'native': Profile(CONTROL, 0), 'short': Profile(CONTROL, 1),
     'draft': Profile(DRAFT, 3), 'deep': Profile(DRAFT, 7), 'draft-fixed': Profile(DRAFT, 3, 'fixed'),
@@ -73,8 +78,11 @@ PROFILES = {
     'draft-slim': Profile(DRAFT_SLIM, 3),
     'draft-slim-head': Profile(DRAFT_SLIM_HEAD, 3),
     'draft-slim-all': Profile(DRAFT_SLIM_ALL, 3),
+    'gdp-fast-packed': Profile(GDP_FAST_PACKED, 3),
 }
-DEFAULT_PROFILE = 'gdp-fast'
+# Default since packed prefill passed the reply-length, long-prefill and concurrent-image checks against
+# gdp-fast, with no measurable change in total output.
+DEFAULT_PROFILE = 'gdp-fast-packed'
 MAX_PARALLEL = 16
 # 16 slots: no measurable change at 1-4 clients and +59% total output at 16 clients on GB10.
 DEFAULT_PARALLEL = 16
@@ -325,7 +333,10 @@ Run ./stop.sh from a second shell to stop the server. Keep the state directory
 private: it contains your development signing key.
 
 Profiles sharing one core (numbers are maximum MTP draft tokens):
-  gdp-fast 3 (default)            recommended GB10 speed profile: SM121 full MoE
+  gdp-fast-packed 3 (default)     recommended GB10 speed profile: gdp-fast + several short
+                                  text prompts in one prefill pass (--packed-prefill);
+                                  does not take --mtp-local-window
+  gdp-fast 3                      gdp-fast-packed without --packed-prefill: SM121 full MoE
                                   + MXFP8 target GDP & LM head + 65,536-token NVFP4
                                   draft shortlist (lossy GDP & LM head)
   draft-slim-head 3               recommended lossless-target profile: draft-fast +
@@ -344,7 +355,7 @@ Profiles sharing one core (numbers are maximum MTP draft tokens):
   gdp-sm121 3                     experimental: give routed MoE all 48 SMs on GB10 TP=1
 
 Use .env.example for overrides. Set PREPARE=0 to require an existing core.
-Compare: python3.12 tools/bench.py --case retrieval --label gdp-fast''')
+Compare: python3.12 tools/bench.py --case retrieval --label gdp-fast-packed''')
     parser.add_argument('action', choices=('start', 'stop', 'prepare'))
     parser.add_argument('--profile', default=os.getenv('FLARE_PROFILE', DEFAULT_PROFILE), choices=PROFILES)
     parser.add_argument('--greedy', action='store_true', help='use a separate top-k 1 export for diagnostics; '
@@ -403,6 +414,8 @@ Compare: python3.12 tools/bench.py --case retrieval --label gdp-fast''')
     selected = PROFILES[args.profile]
     if (overlay_raw or local_window) and selected.drafts < 1:
         raise ValueError('--mtp-overlay and --mtp-local-window require a speculative profile (drafts >= 1)')
+    if local_window and '--packed-prefill' in export.extra:
+        raise ValueError('--mtp-local-window needs a profile without packed prefill, such as gdp-fast')
 
     extra_flags = []
     content_digests = []

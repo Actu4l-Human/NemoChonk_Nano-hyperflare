@@ -76,6 +76,26 @@ class Workflow(unittest.TestCase):
         self.assertNotEqual(greedy, marker('draft', '--greedy'))
         self.assertFalse(self.state.exists())
 
+    def test_packed_prefill_profile_exports_its_own_core_and_serves_like_gdp_fast(self):
+        def preview(profile):
+            run = self.cli('./start.sh', '--dry-run', '--profile', profile)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            lines = run.stdout.splitlines()
+            export, = (s.split() for s in lines if s.startswith('ignition export '))
+            return next(s.split(' | ')[-1] for s in lines if ' | ' in s), export, lines[-1].split()
+
+        fast_marker, fast_export, fast_serve = preview('gdp-fast')
+        packed_marker, packed_export, packed_serve = preview('gdp-fast-packed')
+        self.assertNotEqual(packed_marker, fast_marker)
+        self.assertEqual(set(packed_export) ^ set(fast_export), {'--packed-prefill'})
+        self.assertEqual(packed_serve, fast_serve)
+        window = ('--mtp-local-window', '2048')
+        self.assertNotEqual(self.cli('./start.sh', '--dry-run', '--profile', 'gdp-fast-packed', *window).returncode, 0)
+        self.assertNotEqual(self.cli('./start.sh', '--dry-run', '--profile', 'gdp-fast-packed',
+                                     MTP_LOCAL_WINDOW='2048').returncode, 0)
+        self.assertEqual(self.cli('./start.sh', '--dry-run', '--profile', 'gdp-fast', *window).returncode, 0)
+        self.assertFalse(self.state.exists())
+
     def test_export_knobs_overlays_and_sidecars_isolate_core_digests(self):
         import steering
 
@@ -118,12 +138,13 @@ class Workflow(unittest.TestCase):
             dtype = 'F32' if key.endswith(('in_norm.weight', 'q_norm.weight', 'attn_sink')) else 'BF16'
             specs[key] = (dtype, shape, 0.25)
         overlay.write_bytes(_make_safetensors(specs))
-        ov1_marker, ov1_cmd = marker_and_export(('--mtp-overlay', str(overlay), '--mtp-local-window', '2048'))
+        windowed = ('--profile', 'gdp-fast', '--mtp-overlay', str(overlay), '--mtp-local-window', '2048')
+        ov1_marker, ov1_cmd = marker_and_export(windowed)
         self.assertIn('--mtp-overlay', ov1_cmd)
         self.assertIn('--mtp-local-window 2048', ov1_cmd)
         specs['mtp_norm.weight'] = ('BF16', (3072,), 1.5)
         overlay.write_bytes(_make_safetensors(specs))
-        ov2_marker, _ = marker_and_export(('--mtp-overlay', str(overlay), '--mtp-local-window', '2048'))
+        ov2_marker, _ = marker_and_export(windowed)
         self.assertNotEqual(ov1_marker, ov2_marker)
 
         bad_native = self.cli('./start.sh', '--dry-run', '--profile', 'native', '--mtp-overlay', str(overlay))
@@ -207,11 +228,10 @@ class Workflow(unittest.TestCase):
         self.assertIn('--scheduler-policy interactive', fast_serve)
         self.assertNotIn('--no-mtp-adaptive-verification', sm_serve)
 
-        default_run = self.cli('./start.sh', '--dry-run', FLARE_PROFILE=launch.DEFAULT_PROFILE)
+        default_run = self.cli('./start.sh', '--dry-run')
         self.assertEqual(default_run.returncode, 0, default_run.stderr)
-        self.assertEqual(launch.DEFAULT_PROFILE, 'gdp-fast')
         self.assertEqual(launch.DEFAULT_PREFIX_WORK_PERCENT, 25)
-        self.assertIn(f' | {launch.DEFAULT_PROFILE} | {fast_marker}', default_run.stdout)
+        self.assertIn(f' | {launch.DEFAULT_PROFILE} | ', default_run.stdout)
         self.assertIn('scheduler_checkpoint_extra_work_fraction = 0.25\n', launch.configuration(self.state))
         os.environ['PREFIX_WORK_PERCENT'] = '5'
         try:
