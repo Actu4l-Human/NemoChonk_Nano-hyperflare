@@ -19,7 +19,7 @@ The repository contains zero third-party runtime dependencies for its launcher a
 - `contrib/nemochonk-hyperflare.service` — hardened `systemd --user` loopback service unit (`PREPARE=0`, `HF_HUB_OFFLINE=1`).
 - `patches/ignition-no-gpu-kv-codec.diff` — code hunks of hyperflare-inference #1302; `tools/launch.py:ignition_root()` applies it with `patch --fuzz=0` to a temporary Ignition copy for every export, which passes `--no-gpu-kv-codec`. Its bytes are part of every core digest.
 - `tools/`
-  - `launch.py` — `.env` parser, `STATE_DIR` ownership/mode (`0700`) and `flock` enforcement, `PROFILES` registry (`control`, `native`, `short`, `draft`, `deep`, `draft-fixed`, `gdp`, `gdp-deep`, `gdp-fixed`, `gdp-aware`, `gdp-sm121`, `gdp-fast`), core digest calculation, `aware` Rust binary patching, `os.execve` server handoff, and `pidfd`-verified `stop`.
+  - `launch.py` — `.env` parser, `STATE_DIR` ownership/mode (`0700`) and `flock` enforcement, `PROFILES` registry (`control`, `native`, `short`, `draft`, `deep`, `draft-fixed`, `gdp`, `gdp-deep`, `gdp-fixed`, `gdp-aware`, `gdp-sm121`, `gdp-fast`, `gdp-fast-packed`), core digest calculation, `aware` Rust binary patching, `os.execve` server handoff, and `pidfd`-verified `stop`.
   - `stack.py` — `BUILD_ID` hash, Linux `aarch64` + Python 3.12 + GB10 (`12.1`) + CUDA 13.x/CUPTI validation, pinned git fetches, `uv` verification, and `cargo build --release --locked`.
   - `export.py` — Hugging Face snapshot verification (file size, SHA-256, `Mistral5Config` tensor index/header checks, GB10 unified-memory `Host.discover()` free-DRAM adjustment) and Ignition `plan`/`export`.
   - `recipe_patches.py` — exact single-match string transforms applied only in temporary copies of `hyperflare_recipes` for `--greedy` (`top_k=1`) and GB10 SM121 (`gb10=True`) profiles.
@@ -37,7 +37,7 @@ The repository contains zero third-party runtime dependencies for its launcher a
 ## Verified Commands
 
 ```bash
-# Preview export and serve commands without touching disk or network (default profile: gdp-fast)
+# Preview export and serve commands without touching disk or network (default profile: gdp-fast-packed)
 ./start.sh --dry-run
 ./start.sh --dry-run --profile draft
 
@@ -56,13 +56,13 @@ python3.12 -m pip install -r requirements/eval.txt
 python3.12 -m unittest discover -s tests -v
 
 # Benchmark a running local server (new receipt path required)
-python3.12 tools/bench.py --case retrieval --label gdp-fast --receipt .work/bench.json
-python3.12 tools/bench_load.py --clients 4 --label gdp-fast --receipt .work/load.json
-python3.12 tools/bench_prefix.py --concurrency 4 --warm-queries 16 --label gdp-fast --receipt .work/prefix.json
+python3.12 tools/bench.py --case retrieval --label gdp-fast-packed --receipt .work/bench.json
+python3.12 tools/bench_load.py --clients 4 --label gdp-fast-packed --receipt .work/load.json
+python3.12 tools/bench_prefix.py --concurrency 4 --warm-queries 16 --label gdp-fast-packed --receipt .work/prefix.json
 
 # Run qualification suites against a running server
 python3.12 tools/qualify.py photos
-python3.12 tools/qualify.py quality --label gdp-fast --receipt .work/quality.jsonl
+python3.12 tools/qualify.py quality --label gdp-fast-packed --receipt .work/quality.jsonl
 ```
 
 There is no configured linter, formatter, type checker, or package build step; do not invent commands that do not exist in the repository.

@@ -76,6 +76,26 @@ class Workflow(unittest.TestCase):
         self.assertNotEqual(greedy, marker('draft', '--greedy'))
         self.assertFalse(self.state.exists())
 
+    def test_packed_prefill_profile_exports_its_own_core_and_serves_like_gdp_fast(self):
+        def preview(profile):
+            run = self.cli('./start.sh', '--dry-run', '--profile', profile)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            lines = run.stdout.splitlines()
+            export, = (s.split() for s in lines if s.startswith('ignition export '))
+            return next(s.split(' | ')[-1] for s in lines if ' | ' in s), export, lines[-1].split()
+
+        fast_marker, fast_export, fast_serve = preview('gdp-fast')
+        packed_marker, packed_export, packed_serve = preview('gdp-fast-packed')
+        self.assertNotEqual(packed_marker, fast_marker)
+        self.assertEqual(set(packed_export) ^ set(fast_export), {'--packed-prefill'})
+        self.assertEqual(packed_serve, fast_serve)
+        window = ('--mtp-local-window', '2048')
+        self.assertNotEqual(self.cli('./start.sh', '--dry-run', '--profile', 'gdp-fast-packed', *window).returncode, 0)
+        self.assertNotEqual(self.cli('./start.sh', '--dry-run', '--profile', 'gdp-fast-packed',
+                                     MTP_LOCAL_WINDOW='2048').returncode, 0)
+        self.assertEqual(self.cli('./start.sh', '--dry-run', '--profile', 'gdp-fast', *window).returncode, 0)
+        self.assertFalse(self.state.exists())
+
     def test_export_knobs_overlays_and_sidecars_isolate_core_digests(self):
         import steering
 
@@ -118,12 +138,13 @@ class Workflow(unittest.TestCase):
             dtype = 'F32' if key.endswith(('in_norm.weight', 'q_norm.weight', 'attn_sink')) else 'BF16'
             specs[key] = (dtype, shape, 0.25)
         overlay.write_bytes(_make_safetensors(specs))
-        ov1_marker, ov1_cmd = marker_and_export(('--mtp-overlay', str(overlay), '--mtp-local-window', '2048'))
+        windowed = ('--profile', 'gdp-fast', '--mtp-overlay', str(overlay), '--mtp-local-window', '2048')
+        ov1_marker, ov1_cmd = marker_and_export(windowed)
         self.assertIn('--mtp-overlay', ov1_cmd)
         self.assertIn('--mtp-local-window 2048', ov1_cmd)
         specs['mtp_norm.weight'] = ('BF16', (3072,), 1.5)
         overlay.write_bytes(_make_safetensors(specs))
-        ov2_marker, _ = marker_and_export(('--mtp-overlay', str(overlay), '--mtp-local-window', '2048'))
+        ov2_marker, _ = marker_and_export(windowed)
         self.assertNotEqual(ov1_marker, ov2_marker)
 
         bad_native = self.cli('./start.sh', '--dry-run', '--profile', 'native', '--mtp-overlay', str(overlay))
@@ -207,11 +228,10 @@ class Workflow(unittest.TestCase):
         self.assertIn('--scheduler-policy interactive', fast_serve)
         self.assertNotIn('--no-mtp-adaptive-verification', sm_serve)
 
-        default_run = self.cli('./start.sh', '--dry-run', FLARE_PROFILE=launch.DEFAULT_PROFILE)
+        default_run = self.cli('./start.sh', '--dry-run')
         self.assertEqual(default_run.returncode, 0, default_run.stderr)
-        self.assertEqual(launch.DEFAULT_PROFILE, 'gdp-fast')
         self.assertEqual(launch.DEFAULT_PREFIX_WORK_PERCENT, 25)
-        self.assertIn(f' | {launch.DEFAULT_PROFILE} | {fast_marker}', default_run.stdout)
+        self.assertIn(f' | {launch.DEFAULT_PROFILE} | ', default_run.stdout)
         self.assertIn('scheduler_checkpoint_extra_work_fraction = 0.25\n', launch.configuration(self.state))
         os.environ['PREFIX_WORK_PERCENT'] = '5'
         try:
@@ -231,6 +251,34 @@ class Workflow(unittest.TestCase):
         with self.assertRaises(ValueError):
             sampling(card, 42)
         self.assertEqual(sampling(card, 42, 3584)['thinking_token_budget'], 3584)
+
+    def test_cost_cache_knob_changes_the_serve_command_and_not_the_core(self):
+        def preview(**env):
+            run = self.cli('./start.sh', '--dry-run', '--profile', 'gdp-fast', **env)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            lines = run.stdout.splitlines()
+            return next(s.split(' | ')[-1] for s in lines if ' | ' in s), lines[-1].split()
+
+        marker, serve = preview()
+        self.assertNotIn('--no-scheduler-cost-cache', serve)
+        self.assertEqual(preview(SCHEDULER_COST_CACHE='1'), (marker, serve))
+        cold_marker, cold_serve = preview(SCHEDULER_COST_CACHE='0')
+        self.assertEqual(cold_marker, marker)
+        self.assertEqual(set(cold_serve) ^ set(serve), {'--no-scheduler-cost-cache'})
+        self.assertNotEqual(self.cli('./start.sh', '--dry-run', SCHEDULER_COST_CACHE='off').returncode, 0)
+        self.assertFalse(self.state.exists())
+
+    def test_env_file_accepts_every_template_knob_and_rejects_unknown_keys(self):
+        env_file = self.root / '.env'
+        with unittest.mock.patch.object(launch.stack, 'ROOT', self.root):
+            env_file.write_text((ROOT / '.env.example').read_text(encoding='utf-8'), encoding='utf-8')
+            with unittest.mock.patch.dict(os.environ, clear=True):
+                launch.configure()
+                self.assertEqual(os.environ['SCHEDULER_COST_CACHE'], '1')
+                self.assertEqual(os.environ['FLARE_PROFILE'], launch.DEFAULT_PROFILE)
+            env_file.write_text('SCHEDULER_COST_CACHE=0\nUNKNOWN_KNOB=1\n', encoding='utf-8')
+            with unittest.mock.patch.dict(os.environ, clear=True), self.assertRaisesRegex(ValueError, r'\.env:2'):
+                launch.configure()
 
     def test_budget_and_retrieval_controls_require_their_own_suites(self):
         for options in [('text', '--holdout'), ('vision', '--max-tokens', '8192'), ('mmlu', '--retrieve'),
