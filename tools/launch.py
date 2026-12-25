@@ -97,8 +97,8 @@ def configure():
         return
     keys = {'STATE_DIR', 'CUDA_HOME', 'FLARE_PROFILE', 'PREPARE', 'HF_HUB_OFFLINE',
             'PORT', 'PARALLEL', 'CONTEXT', 'PREFIX_CACHE_GIB', 'PREFIX_WORK_PERCENT',
-            'SCHEDULER_POLICY', 'THINKING_BUDGET', 'IMAGE_CONCURRENCY', 'AUTOTUNE_EFFORT',
-            'STEERING_SIDECAR', 'MTP_OVERLAY', 'MTP_LOCAL_WINDOW'}
+            'SCHEDULER_POLICY', 'SCHEDULER_COST_CACHE', 'THINKING_BUDGET', 'IMAGE_CONCURRENCY',
+            'AUTOTUNE_EFFORT', 'STEERING_SIDECAR', 'MTP_OVERLAY', 'MTP_LOCAL_WINDOW'}
     for n, line in enumerate(path.read_text().splitlines(), 1):
         line = line.strip()
         if not line or line.startswith('#'):
@@ -278,7 +278,8 @@ def serve_command(state, build, core, profile, port):
             '--kv-cache-limit', str(number('CONTEXT', 1048576, 4096, 4194304)), '--kv-cache-extend', 'off',
             '--prefix-cache-memory', f'{cache}G' if cache else '0',
             '--mtp-draft-tokens', str(selected.drafts),
-            *(['--no-mtp-adaptive-verification'] if selected.verification == 'fixed' else [])]
+            *(['--no-mtp-adaptive-verification'] if selected.verification == 'fixed' else []),
+            *([] if number('SCHEDULER_COST_CACHE', 1, 0, 1) else ['--no-scheduler-cost-cache'])]
 
 
 def stop(state):

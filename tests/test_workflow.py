@@ -232,6 +232,34 @@ class Workflow(unittest.TestCase):
             sampling(card, 42)
         self.assertEqual(sampling(card, 42, 3584)['thinking_token_budget'], 3584)
 
+    def test_cost_cache_knob_changes_the_serve_command_and_not_the_core(self):
+        def preview(**env):
+            run = self.cli('./start.sh', '--dry-run', '--profile', 'gdp-fast', **env)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            lines = run.stdout.splitlines()
+            return next(s.split(' | ')[-1] for s in lines if ' | ' in s), lines[-1].split()
+
+        marker, serve = preview()
+        self.assertNotIn('--no-scheduler-cost-cache', serve)
+        self.assertEqual(preview(SCHEDULER_COST_CACHE='1'), (marker, serve))
+        cold_marker, cold_serve = preview(SCHEDULER_COST_CACHE='0')
+        self.assertEqual(cold_marker, marker)
+        self.assertEqual(set(cold_serve) ^ set(serve), {'--no-scheduler-cost-cache'})
+        self.assertNotEqual(self.cli('./start.sh', '--dry-run', SCHEDULER_COST_CACHE='off').returncode, 0)
+        self.assertFalse(self.state.exists())
+
+    def test_env_file_accepts_every_template_knob_and_rejects_unknown_keys(self):
+        env_file = self.root / '.env'
+        with unittest.mock.patch.object(launch.stack, 'ROOT', self.root):
+            env_file.write_text((ROOT / '.env.example').read_text(encoding='utf-8'), encoding='utf-8')
+            with unittest.mock.patch.dict(os.environ, clear=True):
+                launch.configure()
+                self.assertEqual(os.environ['SCHEDULER_COST_CACHE'], '1')
+                self.assertEqual(os.environ['FLARE_PROFILE'], launch.DEFAULT_PROFILE)
+            env_file.write_text('SCHEDULER_COST_CACHE=0\nUNKNOWN_KNOB=1\n', encoding='utf-8')
+            with unittest.mock.patch.dict(os.environ, clear=True), self.assertRaisesRegex(ValueError, r'\.env:2'):
+                launch.configure()
+
     def test_budget_and_retrieval_controls_require_their_own_suites(self):
         for options in [('text', '--holdout'), ('vision', '--max-tokens', '8192'), ('mmlu', '--retrieve'),
                         ('mmlu', '--retry-capped', 'old', '--label', 'draft'),
