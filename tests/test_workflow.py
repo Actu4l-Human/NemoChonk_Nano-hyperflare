@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -33,8 +34,36 @@ class Workflow(unittest.TestCase):
 
     def cli(self, *args, **env):
         return subprocess.run(args, cwd=ROOT, capture_output=True, text=True, timeout=10,
-                              env=dict(PATH=os.environ['PATH'], HOME=str(self.root),
-                                       STATE_DIR=str(self.state), **env))
+                              env={'PATH': os.environ['PATH'], 'HOME': str(self.root),
+                                   'STATE_DIR': str(self.state), **env})
+
+    def test_entrypoints_run_on_a_host_whose_only_python_is_python3(self):
+        tools = self.root / 'bin'
+        tools.mkdir()
+        (tools / 'python3').symlink_to(sys.executable)
+        for name in ('bash', 'readlink', 'dirname'):
+            (tools / name).symlink_to(shutil.which(name))
+        for script in ('./start.sh', './scripts/prepare.sh'):
+            with self.subTest(script=script):
+                result = self.cli(script, '--dry-run', PATH=str(tools))
+                self.assertEqual(result.returncode, 0, result.stderr)
+        rejected = self.cli('./stop.sh', '--dry-run', PATH=str(tools))
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+
+    def test_host_check_accepts_python_3_12_and_newer(self):
+        def spark(version):
+            return unittest.mock.patch.multiple(
+                launch.stack,
+                sys=SimpleNamespace(platform='linux', version_info=version),
+                platform=SimpleNamespace(machine=lambda: 'aarch64'),
+                shutil=SimpleNamespace(which=lambda name: f'/usr/bin/{name}'),
+                subprocess=SimpleNamespace(check_output=lambda *args, **kwargs: 'NVIDIA GB10, 12.1\n'))
+
+        for version in ((3, 12, 3), (3, 14, 4)):
+            with self.subTest(version=version), spark(version):
+                launch.stack.check_host(plan=True)
+        with spark((3, 11, 9)), self.assertRaises(RuntimeError):
+            launch.stack.check_host(plan=True)
 
     def test_preview_never_creates_state_and_rejects_oversubscribed_slots(self):
         result = self.cli('./start.sh', '--dry-run', '--profile', 'native', PARALLEL='2')

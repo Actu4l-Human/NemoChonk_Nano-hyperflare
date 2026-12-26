@@ -10,30 +10,34 @@ permissions:
 
 jobs:
   test:
-    name: Python 3.12 CPU tests & dry-run previews
+    name: Python ${{ matrix.python }} CPU tests & dry-run previews
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.14"]
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: requirements/eval.txt
 
       - name: Install evaluation test dependencies
-        run: "python3.12 -m pip install --only-binary=:all: -r requirements/eval.txt"
+        run: "python3 -m pip install --only-binary=:all: -r requirements/eval.txt"
 
       - name: Byte-compile tools and tests
-        run: python3.12 -EBs -m py_compile tools/*.py tests/*.py
+        run: python3 -EBs -m py_compile tools/*.py tests/*.py
 
       - name: Run unit tests
-        run: python3.12 -EBs -m unittest discover -s tests -v
+        run: python3 -EBs -m unittest discover -s tests -v
 
       - name: Verify dry-run launch previews across all profiles
         run: |
-          python3.12 -EBs - <<'PY'
+          python3 -EBs - <<'PY'
           import subprocess, sys
           sys.path.insert(0, 'tools')
           from launch import PROFILES

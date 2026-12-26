@@ -20,8 +20,8 @@ BUILD_ID = hashlib.sha256(b''.join((REQ / f).read_bytes() for f in
 
 
 def check_host(plan):
-    if (sys.platform, platform.machine(), sys.version_info[:2]) != ('linux', 'aarch64', (3, 12)):
-        raise RuntimeError('Use Linux arm64 with Python 3.12 on a DGX Spark')
+    if (sys.platform, platform.machine()) != ('linux', 'aarch64') or sys.version_info < (3, 12):
+        raise RuntimeError('Use Linux arm64 with Python 3.12 or newer on a DGX Spark')
     needed = ['git', 'nvidia-smi']
     if not plan:
         needed += ['cargo', 'rustc', 'protoc', 'pkg-config', 'cmake', 'ninja', 'c++', 'make']
@@ -77,7 +77,7 @@ def install(state, build, plan, lock):
     build.mkdir(parents=True, exist_ok=True)
     env = environment(state)
     venv = build / ('planner' if plan else 'exporter')
-    env['UV_PROJECT_ENVIRONMENT'] = str(venv)
+    env.update(UV_PROJECT_ENVIRONMENT=str(venv), UV_PYTHON_INSTALL_DIR=str(build / 'python'), UV_NO_CONFIG='1')
     offline = env['HF_HUB_OFFLINE'] == '1'
 
     def run(*args):
@@ -101,8 +101,7 @@ def install(state, build, plan, lock):
     for name in ('pyproject.toml', 'uv.lock'):
         shutil.copyfile(REQ / name, build / name)
     print(f'Preparing the locked {venv.name} environment...', flush=True)
-    run(build / 'uv', 'sync', '--frozen', '--no-python-downloads', '--python', sys.executable,
-        *(['--only-group', 'plan'] if plan else []))
+    run(build / 'uv', 'sync', '--frozen', '--managed-python', *(['--only-group', 'plan'] if plan else []))
     if not plan and not (build / 'flare').exists():
         run('cargo', 'build', '--release', '--locked', '--manifest-path', 'engine/flare-cli/Cargo.toml')
         (build / 'engine/flare-cli/target/release/flare').replace(build / 'flare')

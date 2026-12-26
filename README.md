@@ -9,11 +9,11 @@ Review the model license, publisher fingerprint, and usage terms in your termina
 ## Hardware & Software Prerequisites
 
 - **Host hardware:** NVIDIA DGX Spark with a **GB10 (`sm_121`, compute capability `12.1`)** on GPU 0 (`linux` / `aarch64`), an idle GPU (`--memory-limit 100G` with `[memory] reserve = "8G"`), and disk space for ~63.3 GB of safetensors shards plus the compiled core, build dependencies, staging directories, and caches.
-- **OS & Python:** Linux ARM64 (`aarch64`) with **Python 3.12** (`python3.12` + development headers).
+- **OS & Python:** Linux ARM64 (`aarch64`) with the system `python3`, version **3.12 or newer**. The launcher and benchmarks need only its standard library. The exporter runs on its own CPython 3.12: before the first export, the pinned uv downloads it into `$STATE_DIR/build/<BUILD_ID>/python` and rejects an archive whose SHA-256 differs from the one built into that uv release. For this step uv ignores the user-level uv configuration, including a global Python pin.
 - **CUDA & native build tools:**
   - CUDA 13.x toolkit (`CUDA_HOME`, default `/usr/local/cuda`) including `nvcc` and **CUPTI** headers/libraries (`cupti.h` and `libcupti.so`).
   - Rust 1.88+ (`cargo`, `rustc`), `git`, `nvidia-smi`, `cmake`, `ninja`, `pkg-config`, `protoc`, `c++`, `make`, plus `libssl-dev` and `liburing-dev`.
-  - Note: `--plan` mode (`scripts/prepare.sh --plan`) checks host architecture, Python 3.12, `git`, `nvidia-smi` (GB10 SM121), and Hugging Face checkpoint/tensor metadata without compiling the exporter or downloading the 63 GB weight shards.
+  - Note: `--plan` mode (`scripts/prepare.sh --plan`) checks host architecture, the system Python version, `git`, `nvidia-smi` (GB10 SM121), and Hugging Face checkpoint/tensor metadata without compiling the exporter or downloading the 63 GB weight shards.
 
 ## Quick Start
 
@@ -122,22 +122,22 @@ All evaluation tools target a running loopback Flare server (default `--port 888
 
 ```bash
 # Serial native chat latency, decode tok/s, and MTP draft acceptance (arithmetic | retrieval | json | code)
-python3.12 tools/bench.py --case retrieval --label gdp-fast-packed --receipt .work/bench-gdp-fast-packed.json
+python3 tools/bench.py --case retrieval --label gdp-fast-packed --receipt .work/bench-gdp-fast-packed.json
 
 # Warm prefix-cache benchmark (reuses one cache_salt across warmup + measured runs)
-python3.12 tools/bench.py --case json --repeat-prefix --warmup 1 --runs 5 --receipt .work/bench-cached.json
+python3 tools/bench.py --case json --repeat-prefix --warmup 1 --runs 5 --receipt .work/bench-cached.json
 
 # Closed-loop concurrent client load (1, 2, 4, 8 or 16 clients x 4 cases each; rejects prompt cache hits)
-python3.12 tools/bench_load.py --clients 4 --label gdp-fast-packed --receipt .work/load-c4.json
+python3 tools/bench_load.py --clients 4 --label gdp-fast-packed --receipt .work/load-c4.json
 
 # Shared-system-prompt prefix checkpointing benchmark (1 cold seed + distinct warm queries at c=1, 2, or 4)
-python3.12 tools/bench_prefix.py --concurrency 4 --warm-queries 16 --label gdp-fast-packed --receipt .work/prefix-c4.json
+python3 tools/bench_prefix.py --concurrency 4 --warm-queries 16 --label gdp-fast-packed --receipt .work/prefix-c4.json
 
 # Multi-turn reuse when the client drops earlier reasoning, with 8 unrelated 8K requests between turns
-python3.12 tools/bench_multiturn.py --conversations 6 --turns 3 --cold 8 --receipt .work/multiturn.json
+python3 tools/bench_multiturn.py --conversations 6 --turns 3 --cold 8 --receipt .work/multiturn.json
 
 # The bench_load tasks against any OpenAI-compatible server, scored from streaming and usage only
-python3.12 tools/bench_openai.py --url http://127.0.0.1:8888 --model NemoChonk-Nano-95B-A7B-Heretic \
+python3 tools/bench_openai.py --url http://127.0.0.1:8888 --model NemoChonk-Nano-95B-A7B-Heretic \
 	--clients 1 4 16 --round 0 --label gdp-fast-packed --receipt .work/openai-gdp-fast-packed.json
 ```
 
@@ -267,36 +267,36 @@ Measured on the 48-SM `gdp-fast` core with the same 5-round A/B, prefill, qualit
 Prepare evaluation dependencies and datasets outside the serving environment once:
 
 ```bash
-python3.12 -m pip install -r requirements/eval.txt
+python3 -m pip install -r requirements/eval.txt
 hf download TIGER-Lab/MMLU-Pro data/test-00000-of-00001.parquet \
   --repo-type dataset \
   --revision b189ec765aa7ed75c8acfea42df31fdae71f97be \
   --local-dir .work/eval-data/mmlu
-python3.12 tools/qualify.py photos
+python3 tools/qualify.py photos
 ```
 
 With `./start.sh` running, score individual or combined suites:
 
 ```bash
 # Combined quality suite: 168 MMLU-Pro items + 35 deterministic text checks + 16 vision probes
-python3.12 tools/qualify.py quality --label gdp-fast-packed --receipt .work/quality.jsonl
+python3 tools/qualify.py quality --label gdp-fast-packed --receipt .work/quality.jsonl
 
 # Individual suites: text | vision | mmlu
-python3.12 tools/qualify.py text --label gdp-fast-packed --receipt .work/text.jsonl
-python3.12 tools/qualify.py vision --label gdp-fast-packed --receipt .work/vision.jsonl
-python3.12 tools/qualify.py mmlu --label gdp-fast-packed --holdout --max-tokens 16384 --receipt .work/mmlu-holdout.jsonl
+python3 tools/qualify.py text --label gdp-fast-packed --receipt .work/text.jsonl
+python3 tools/qualify.py vision --label gdp-fast-packed --receipt .work/vision.jsonl
+python3 tools/qualify.py mmlu --label gdp-fast-packed --holdout --max-tokens 16384 --receipt .work/mmlu-holdout.jsonl
 
 # Retry only length-truncated rows from a 4096-token MMLU baseline with matching label, workers, and seed
-python3.12 tools/qualify.py mmlu --label gdp-fast-packed --retry-capped .work/quality.jsonl --max-tokens 8192 --receipt .work/mmlu-retry.jsonl
+python3 tools/qualify.py mmlu --label gdp-fast-packed --retry-capped .work/quality.jsonl --max-tokens 8192 --receipt .work/mmlu-retry.jsonl
 
 # Proportional per-request thinking budget (87.5% of max_tokens) + automatic 16K retry on finish_reason=length
-python3.12 tools/qualify.py mmlu --label gdp-fast-packed --holdout --auto-thinking-budget --auto-retry-max-tokens 16384 --receipt .work/mmlu-policy.jsonl
+python3 tools/qualify.py mmlu --label gdp-fast-packed --holdout --auto-thinking-budget --auto-retry-max-tokens 16384 --receipt .work/mmlu-policy.jsonl
 
 # Loopback HTTP gateway: retries non-streaming length truncations once at 16384 tokens (add --auto-budget for a proportional thinking budget)
-python3.12 tools/reasoning_policy.py --upstream-port 8888 --port 8889
+python3 tools/reasoning_policy.py --upstream-port 8888 --port 8889
 
 # Long-context needle retrieval up to ~1.04M tokens (--retrieve lexical or --retrieve-hybrid 50%-overlap BM25 + 3-gram)
-python3.12 tools/qualify.py context --sizes 524288 --positions 50 --retrieve-hybrid --receipt .work/context-512k.jsonl
+python3 tools/qualify.py context --sizes 524288 --positions 50 --retrieve-hybrid --receipt .work/context-512k.jsonl
 ```
 
 ## Systemd User Service (`contrib/`)
@@ -309,6 +309,8 @@ On the 196 held-out MMLU-Pro questions with `gdp-fast`, the retry raised correct
 
 After you pull a change to `requirements/`, run `./scripts/prepare.sh` once before you restart the service. New pins build a new exporter and core, and `PREPARE=0` refuses to start without them.
 
+The exporter does not depend on the system Python. If an OS upgrade removes the interpreter that an older exporter environment was built on, signed cores keep serving, and the next export with `HF_HUB_OFFLINE=0` rebuilds the environment.
+
 `FUSED_FP8_PREFILL` is gone: on FlashInfer `040a51d9`, export autotuning selects the fused FP8 prefill indexer by itself. Delete that line from an older `.env`, because the parser rejects unknown keys.
 
 ## Running Unit Tests
@@ -316,7 +318,7 @@ After you pull a change to `requirements/`, run `./scripts/prepare.sh` once befo
 CPU-only unit tests cover launcher dry-run behavior, profile/core markers, state-directory safety, recipe overlays, MMLU-Pro splits, quality/vision/retrieval cases, and benchmark accounting:
 
 ```bash
-python3.12 -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v
 ```
 
 ## Project Structure
@@ -324,14 +326,14 @@ python3.12 -m unittest discover -s tests -v
 ```text
 .
 ├── .env.example                 # Literal KEY=value configuration template
-├── .github/workflows/ci.yml     # Ubuntu Python 3.12 CPU unit tests & dry-run launch checks
+├── .github/workflows/ci.yml     # Ubuntu Python 3.12 and 3.14 CPU unit tests & dry-run launch checks
 ├── contrib/                     # Hardened systemd --user loopback service unit template
 ├── patches/
 │   └── ignition-no-gpu-kv-codec.diff  # hyperflare-inference #1302, applied to a temp copy of Ignition per export
-├── start.sh                     # Wrapper: python3.12 -EBs tools/launch.py start "$@"
-├── stop.sh                      # Wrapper: python3.12 -EBs tools/launch.py stop "$@"
+├── start.sh                     # Wrapper: python3 -EBs tools/launch.py start "$@"
+├── stop.sh                      # Wrapper: python3 -EBs tools/launch.py stop "$@"
 ├── scripts/
-│   └── prepare.sh               # Wrapper: python3.12 -EBs tools/launch.py prepare "$@"
+│   └── prepare.sh               # Wrapper: python3 -EBs tools/launch.py prepare "$@"
 ├── requirements/
 │   ├── model.json               # Pinned HF repository, revision, file sizes, and SHA-256 digests
 │   ├── sources.json             # Pinned hyperflare-inference, hyperflare-recipes, and uv digests

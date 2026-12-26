@@ -19,7 +19,7 @@ After=nemochonk-hyperflare.service
 [Service]
 Type=simple
 WorkingDirectory=%h/nemochonk_nano-hyperflare
-ExecStart=/usr/bin/python3.12 -EBs %h/nemochonk_nano-hyperflare/tools/reasoning_policy.py --upstream-port 8888 --port 8889
+ExecStart=/usr/bin/python3 -EBs %h/nemochonk_nano-hyperflare/tools/reasoning_policy.py --upstream-port 8888 --port 8889
 Restart=on-failure
 RestartSec=5
 UMask=0077

@@ -323,9 +323,9 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog='''First run: scripts/prepare.sh --plan checks the GB10 and checkpoint metadata.
 For export, use an idle Spark with CUDA 13.x including CUPTI, Rust 1.88+,
-Git, CMake, Ninja, pkg-config, protoc, build-essential, Python 3.12 headers,
-libssl-dev and liburing-dev. Allow space for 63 GB of weights plus the
-compiled core, build dependencies, staging and caches.
+Git, CMake, Ninja, pkg-config, protoc, build-essential, libssl-dev and
+liburing-dev. Allow space for 63 GB of weights plus the compiled core,
+build dependencies, staging and caches.
 
 ./start.sh builds the exporter and Flare, signs a local core and runs Flare
 on 127.0.0.1:8888. Review the publisher and model license in your terminal.
@@ -355,7 +355,7 @@ Profiles sharing one core (numbers are maximum MTP draft tokens):
   gdp-sm121 3                     experimental: give routed MoE all 48 SMs on GB10 TP=1
 
 Use .env.example for overrides. Set PREPARE=0 to require an existing core.
-Compare: python3.12 tools/bench.py --case retrieval --label gdp-fast-packed''')
+Compare: python3 tools/bench.py --case retrieval --label gdp-fast-packed''')
     parser.add_argument('action', choices=('start', 'stop', 'prepare'))
     parser.add_argument('--profile', default=os.getenv('FLARE_PROFILE', DEFAULT_PROFILE), choices=PROFILES)
     parser.add_argument('--greedy', action='store_true', help='use a separate top-k 1 export for diagnostics; '
