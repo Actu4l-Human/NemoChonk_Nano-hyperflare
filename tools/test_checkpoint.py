@@ -56,6 +56,28 @@ class CheckpointTest(unittest.TestCase):
         self.assertEqual(shard.readlink(), Path("../../../blobs") / blob.name)
         self.assertEqual(blob.read_bytes(), b"abc")
 
+    def test_verify_follows_hub_shared_blob_links(self):
+        # huggingface_hub 2.x: snapshot -> repo blobs/<id> -> hub blobs/<xx>/<sha256>.
+        shard = self.snapshot / "parts/one.bin"
+        digest = self.pins["parts/one.bin"][1]
+        shared = self.root / "hub/blobs" / digest[:2] / digest
+        shared.parent.mkdir(parents=True)
+        shard.rename(shared)
+        blob = self.snapshot.parents[1] / "blobs" / digest
+        blob.parent.mkdir()
+        blob.symlink_to(Path("../../blobs") / digest[:2] / digest)
+        shard.symlink_to("../../../blobs/" + digest)
+        self.cli("verify", self.snapshot, self.view)
+        self.assertEqual((self.view / "parts/one.bin").resolve(), shared)
+        blob.unlink()
+        elsewhere = self.root / "hub/models--org--Other/blobs" / digest
+        elsewhere.parent.mkdir(parents=True)
+        shared.rename(elsewhere)
+        blob.symlink_to(Path("../../models--org--Other/blobs") / digest)
+        shutil.rmtree(self.view)
+        self.cli("verify", self.snapshot, self.view, status=2)
+        self.assertFalse(self.view.exists())
+
     def test_view_contains_only_pinned_links_and_is_reused_after_rehashing(self):
         (self.snapshot / "unlisted").write_bytes(b"extra")
         self.cli("verify", self.snapshot, self.view)

@@ -70,10 +70,12 @@ def fingerprint(snapshot, name, expected=None):
     path = snapshot / name
     if path.parent.resolve() != path.parent:
         raise ValueError(f"{path}: symlink in snapshot directory path")
-    # Hub snapshots link individual files into the same repository's blob store.
+    # Hub snapshots link individual files into the same repository's blob store. With
+    # huggingface_hub's shared blobs, that blob links on to hub/blobs/<xx>/<sha256>.
     target = path.resolve()
-    if not target.is_relative_to(snapshot) and not (
-            snapshot.parent.name == "snapshots" and target.parent == snapshot.parents[1] / "blobs"):
+    hub = snapshot.parent.name == "snapshots"
+    if not (target.is_relative_to(snapshot) or hub and (
+            target.parent == snapshot.parents[1] / "blobs" or target.parents[1] == snapshot.parents[2] / "blobs")):
         raise ValueError(f"{path}: link outside the checkpoint")
     before = path.stat()
     if not stat.S_ISREG(before.st_mode):
