@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
+# Serve one local Hyperflare core on GPU 0.
 set -euo pipefail
-export FLARE_CALLER_CWD="$PWD"
 cd "$(dirname "$(readlink -f "$0")")"
-exec python3 -EBs tools/launch.py start "$@"
+source ./scripts/config.sh start
+exec "$launcher_python" -EBs tools/service.py start "$@"

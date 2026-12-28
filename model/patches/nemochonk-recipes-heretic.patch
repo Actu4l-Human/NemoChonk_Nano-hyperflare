@@ -1,0 +1,37 @@
+diff --git a/hyperflare_recipes/recipes/mistral5/recipe.py b/hyperflare_recipes/recipes/mistral5/recipe.py
+index 5e2b282c96ef81d4c12261bb997ea013be71bea5..504b24f3be8e2e0a0a43cb12c08c0278fe05d66e 100644
+--- a/hyperflare_recipes/recipes/mistral5/recipe.py
++++ b/hyperflare_recipes/recipes/mistral5/recipe.py
+@@ -867,7 +867,17 @@ def prepare(
+ 
+ def usage(prepared):
+     report = prepared.memory_report
+-    return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
++    ranks = tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
++    # NemoChonk: on GB10 CUDA free excludes reclaimable file cache. Use the planner's live DRAM budget.
++    from ignition.cli.preparation import Host
++
++    gpus = Host.discover().gpus
++    if len(ranks) == 1 and len(gpus) == 1 and gpus[0].integrated:
++        (rank,), (gpu,) = ranks, gpus
++        print(f"After capture: {gpu.free_bytes / 2**30:.2f} GiB available on {gpu.name} "
++              f"({rank.free_bytes / 2**30:.2f} GiB CUDA free)", flush=True)
++        ranks = (replace(rank, free_bytes=gpu.free_bytes),)
++    return ranks
+ 
+ 
+ RECIPE = Recipe(
+@@ -891,6 +901,13 @@ RECIPE = Recipe(
+     checkpoints=(
+         _nano_checkpoint("nemochonk-nano"),
+         _nano_checkpoint("mistral5"),
++        replace(
++            _nano_checkpoint("nemochonk-heretic"),
++            repository="synthetic0x/NemoChonk-Nano-95B-A7B-Heretic",
++            revision="10de1c683c072e9aa50965cd629faad8e1e76a1c",
++            stored_bytes=63_290_582_598,
++            served_model_name="NemoChonk-Nano-95B-A7B-Heretic",
++        ),
+         _flash_checkpoint("nemochonk-flash"),
+         _flash_checkpoint("mistral5-flash"),
+     ),

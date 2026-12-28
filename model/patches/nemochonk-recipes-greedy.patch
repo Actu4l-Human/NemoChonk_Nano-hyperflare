@@ -1,0 +1,13 @@
+diff --git a/hyperflare_recipes/recipes/mistral5/recipe.py b/hyperflare_recipes/recipes/mistral5/recipe.py
+index 504b24f3be8e2e0a0a43cb12c08c0278fe05d66e..2f685389ed8bbac2136b8d92a92b7a8f97c555df 100644
+--- a/hyperflare_recipes/recipes/mistral5/recipe.py
++++ b/hyperflare_recipes/recipes/mistral5/recipe.py
+@@ -892,7 +892,7 @@ RECIPE = Recipe(
+     sampling_defaults=SamplingDefaults(
+         temperature=1.0,
+         top_p=1.0,
+-        top_k=-1,
++        top_k=1,
+         min_p=0.005,
+         repetition_penalty=1.0,
+         presence_penalty=0.0,

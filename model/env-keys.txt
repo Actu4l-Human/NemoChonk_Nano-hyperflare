@@ -1,0 +1,14 @@
+# Additional NemoChonk .env keys, one uppercase name per line.
+# Export (model/launch.py plan): each value selects its own core record.
+GREEDY
+IMAGE_CONCURRENCY
+AUTOTUNE_EFFORT
+STEERING_SIDECAR
+MTP_OVERLAY
+MTP_LOCAL_WINDOW
+# Serving (model/launch.py hooks).
+PREFIX_CACHE_GIB
+PREFIX_WORK_PERCENT
+THINKING_BUDGET
+# Renamed: accepted only to report the new name.
+SCHEDULER_POLICY

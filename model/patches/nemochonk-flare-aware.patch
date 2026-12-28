@@ -1,0 +1,15 @@
+Experimental gdp-aware runtime (lab only, never built by the launcher): the pinned CLI retired
+--mtp-adaptive-verification-alpha, so fix Helios prefix survival p**alpha at batch:alpha 2:1,4:0.75.
+
+diff --git a/flare-cli/src/main.rs b/flare-cli/src/main.rs
+index 1413fce14404c14087576ede5a52d815ef0561cd..a4cf1ebf9ea71160141cc43ebd7f3d8fb889c0d3 100644
+--- a/flare-cli/src/main.rs
++++ b/flare-cli/src/main.rs
+@@ -506,6 +506,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
+     let mut config = owner.server_config().clone();
+     config["bind"] = bind.to_string().into();
+     config["scheduler_policy"] = args.server.scheduler_policy.into();
++    config["mtp_adaptive_verification_alpha"] = "2:1,4:0.75".into();
+     if let Some(fraction) = configuration.server.scheduler_checkpoint_extra_work_fraction {
+         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
+     }

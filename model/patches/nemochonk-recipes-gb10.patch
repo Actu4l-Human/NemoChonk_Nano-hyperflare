@@ -1,0 +1,470 @@
+diff --git a/hyperflare_recipes/components/vocabulary.py b/hyperflare_recipes/components/vocabulary.py
+index 3d670de3794d9db580d571d827683008c1bbd812..2dbe4bd47cbc50e81cfce97553b6328655f33604 100644
+--- a/hyperflare_recipes/components/vocabulary.py
++++ b/hyperflare_recipes/components/vocabulary.py
+@@ -64,7 +64,7 @@ class PreparedVocabularyProjection:
+ 
+     def __init__(self, source, weight, local_output, output, *, runtime, session,
+                  coordinator, name, activation_mode="a16", buffers=None, row_indices=None, workspace=None, gather=True,
+-                 plan_override=None):
++                 rounded=None, plan_override=None):
+         rows = source.shape[0]
+         if row_indices is None and (not 0 < output.shape[0] <= rows or not gather and output.shape[0] != rows):
+             raise ValueError("vocabulary output must cover the projected rows or a gathered prefix")
+@@ -93,7 +93,7 @@ class PreparedVocabularyProjection:
+             if local_output.dtype == torch.float32:
+                 self.projection = WidenedQuantizedProjection(source, weight, local_output,
+                     session=session, name=f"{name}.projection", activation_mode=activation_mode, workspace=workspace,
+-                    plan_override=plan_override)
++                    rounded=rounded, plan_override=plan_override)
+             else:
+                 self.projection = QuantizedProjection(source, weight, local_output,
+                     session=session, name=f"{name}.projection", activation_mode=activation_mode, workspace=workspace,
+diff --git a/hyperflare_recipes/recipes/mistral5/bootstrap.py b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+index 61527b9132013bae8d803bb4fba84f0a6767ff03..94678bad68d85c613b184a5e2918ed0534d8ff5a 100644
+--- a/hyperflare_recipes/recipes/mistral5/bootstrap.py
++++ b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+@@ -517,6 +517,14 @@ class PreparationConfig(BasePreparationConfig):
+     def gdp_quantization(self) -> str | None:
+         return self.parameters.gdp_quantization.gdp_quantization
+ 
++    @property
++    def draft_vocab_size(self) -> int | None:
++        return self.parameters.draft_vocab_size
++
++    @property
++    def sm121_full_moe(self) -> bool:
++        return bool(self.parameters.sm121_full_moe)
++
+     @property
+     def steering_sidecar(self) -> str | None:
+         return self.parameters.steering_sidecar
+@@ -662,9 +670,9 @@ class PreparationConfig(BasePreparationConfig):
+             raise ValueError(
+                 f"gdp_quantization must be None or 'mxfp8', got {self.gdp_quantization!r}"
+             )
+-        if self.lm_head_quantization not in (None, "bf12"):
++        if self.lm_head_quantization not in (None, "bf12", "mxfp8", "nvfp4"):
+             raise ValueError(
+-                f"lm_head_quantization must be None or 'bf12', got {self.lm_head_quantization!r}"
++                f"lm_head_quantization must be None, 'bf12', 'mxfp8', or 'nvfp4', got {self.lm_head_quantization!r}"
+             )
+         if self.mtp_only and (not self.mtp or self.speculative_fixed_width == 1):
+             raise ValueError("--mtp-only requires enabled MTP speculation with positive draft depth")
+@@ -1817,6 +1825,7 @@ class _SpeculativeContext:
+                 weights, max_verify_tokens, mode="verify"
+             ),
+             dedicated_selected_positions=pool.include_donor_indices,
++            allocate_logits_rounded=not isinstance(weights.lm_head, torch.Tensor),
+         )
+ 
+     def verify_scratch_for(self, tokens: int) -> DecoderScratch:
+@@ -2782,6 +2791,10 @@ def _preparation_identities(
+     if config.gdp_quantization is not None:
+         tuning_payload["gdp_quantization"] = config.gdp_quantization
+         forward_namespace["gdp_quantization"] = config.gdp_quantization
++    if config.draft_vocab_size is not None:
++        forward_namespace["draft_vocab_size"] = config.draft_vocab_size
++    if config.sm121_full_moe:
++        forward_namespace["sm121_full_moe"] = True
+     if config.packed_prefill:
+         forward_namespace["packed_prefill"] = True
+     if steering_sidecar_sha256 is not None:
+@@ -3001,6 +3014,8 @@ def prepare_rank(
+                 draft_head_quantization=config.draft_head_quantization,
+                 gdp_quantization=config.gdp_quantization,
+                 lm_head_quantization=config.lm_head_quantization,
++                draft_vocab_size=config.draft_vocab_size,
++                sm121_full_moe=config.sm121_full_moe,
+                 steering_sidecar=config.steering_sidecar,
+                 tiered_packer=tiered.packer,
+                 host_allocator=host_weight_allocator,
+@@ -3568,6 +3583,7 @@ def _prepare_rank_body(
+             allocate_tiered_scratch=tiered.enabled,
+             allocate_tiered_prefill_acc=tiered.enabled,
+             dedicated_selected_positions=pool.include_donor_indices,
++            allocate_logits_rounded=not isinstance(weights.lm_head, torch.Tensor),
+         )
+         zero_scratch_tensors.extend(_decoder_scratch_tensors(shared_prefill_scratch))
+         prefill_indexer_supertile_k = 4096 if (tiered.enabled and _is_low_vram_discrete_gpu(device)) else 0
+diff --git a/hyperflare_recipes/recipes/mistral5/decoder.py b/hyperflare_recipes/recipes/mistral5/decoder.py
+index 494ea3155f618b37a7f36b59879e0b656e503f60..75cf327552aab2ec2e78584bb2765571c764bd0e 100644
+--- a/hyperflare_recipes/recipes/mistral5/decoder.py
++++ b/hyperflare_recipes/recipes/mistral5/decoder.py
+@@ -293,6 +293,7 @@ class DecoderScratch:
+     reduced_dense_ffn: torch.Tensor
+     moe: LatentMoEScratch
+     overlay_slab: torch.Tensor | None = None
++    local_logits_rounded: torch.Tensor | None = None
+ 
+     @classmethod
+     def allocate(
+@@ -316,6 +317,7 @@ class DecoderScratch:
+         allocate_tiered_scratch: bool = False,
+         allocate_tiered_prefill_acc: bool = False,
+         dedicated_selected_positions: bool = False,
++        allocate_logits_rounded: bool = False,
+     ) -> DecoderScratch:
+         if type(tokens) is not int or tokens <= 0:
+             raise ValueError("DecoderScratch token capacity must be a positive integer")
+@@ -330,11 +332,14 @@ class DecoderScratch:
+             selected_hidden = torch.zeros((eff_logit_rows, dim), dtype=torch.bfloat16, device=device)
+ 
+         local_logits: torch.Tensor | None = None
++        local_logits_rounded: torch.Tensor | None = None
+         logits: torch.Tensor | None = None
+         if compute_logits:
+             logits_dtype = torch.float32 if config.unemb_logits_in_fp32 else torch.bfloat16
+             local_vocab = config.vocab_size // world_size
+             local_logits = torch.zeros((eff_logit_rows, local_vocab), dtype=logits_dtype, device=device)
++            if allocate_logits_rounded and logits_dtype == torch.float32:
++                local_logits_rounded = torch.zeros((eff_logit_rows, local_vocab), dtype=torch.bfloat16, device=device)
+             eff_full_logit_rows = eff_logit_rows if full_logit_rows is None else int(full_logit_rows)
+             logits = (
+                 local_logits
+@@ -438,6 +443,7 @@ class DecoderScratch:
+                 allocate_tiered_prefill_acc=allocate_tiered_prefill_acc,
+             ),
+             overlay_slab=slab,
++            local_logits_rounded=local_logits_rounded,
+         )
+ 
+     def rows(self, tokens: int, *, logit_rows: int | None = None, gather_logits: bool = True) -> DecoderScratch:
+@@ -461,9 +467,13 @@ class DecoderScratch:
+ 
+         if eff_logit_rows is None:
+             local_logits = self.local_logits
++            local_logits_rounded = self.local_logits_rounded
+             logits = local_logits if not gather_logits else self.logits
+         else:
+             local_logits = None if self.local_logits is None else self.local_logits[:eff_logit_rows]
++            local_logits_rounded = (
++                None if self.local_logits_rounded is None else self.local_logits_rounded[:eff_logit_rows]
++            )
+             if self.logits is None:
+                 logits = None
+             elif not gather_logits or self.logits is self.local_logits:
+@@ -491,6 +501,7 @@ class DecoderScratch:
+             reduced_dense_ffn=self.reduced_dense_ffn[:tokens],
+             moe=self.moe.rows(tokens),
+             overlay_slab=self.overlay_slab,
++            local_logits_rounded=local_logits_rounded,
+         )
+ 
+ 
+@@ -551,9 +562,12 @@ def _decoder_moe_reserve_sms(
+     mode: str,
+     device: torch.device,
+     collective_sms: int,
++    sm121_full_moe: bool = False,
+ ) -> int:
+     """Return SMs reserved from overlapped routed MoE for collectives and concurrent mixers."""
+     if stream_overlap and mode not in ("prefill", "mixed") and device.type == "cuda":
++        if sm121_full_moe and torch.cuda.get_device_capability(device) == (12, 1):
++            return collective_sms
+         sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+         return max(collective_sms, max(4, sm_count // 4))
+     return collective_sms
+@@ -766,6 +780,7 @@ class PreparedMistral5Decoder:
+                 mode=self.mode,
+                 device=self.device,
+                 collective_sms=collective_sms,
++                sm121_full_moe=getattr(weights, "sm121_full_moe", False),
+             )
+         )
+ 
+@@ -817,6 +832,7 @@ class PreparedMistral5Decoder:
+                 allocate_tiered_scratch=has_tiered_moe,
+                 allocate_tiered_prefill_acc=decoder_needs_tiered_prefill_acc(weights, self.tokens, mode=mode),
+                 dedicated_selected_positions=pool.include_donor_indices,
++                allocate_logits_rounded=not isinstance(weights.lm_head, torch.Tensor),
+             )
+             if scratch is None
+             else scratch
+@@ -1226,6 +1242,8 @@ class PreparedMistral5Decoder:
+                 session=session,
+                 coordinator=coordinator,
+                 name=f"{name}.lm_head",
++                workspace=workspace,
++                rounded=self.scratch.local_logits_rounded,
+                 gather=gather,
+             )
+ 
+diff --git a/hyperflare_recipes/recipes/mistral5/mtp.py b/hyperflare_recipes/recipes/mistral5/mtp.py
+index e393de25a84bacd5d9b02e68ee13cefb8f72904a..0c3b1e82c8736e16eb7bce43d1d997487c19d2e0 100644
+--- a/hyperflare_recipes/recipes/mistral5/mtp.py
++++ b/hyperflare_recipes/recipes/mistral5/mtp.py
+@@ -1860,10 +1860,17 @@ class _MTPLane(_MTPCacheWriteLane):
+ 
+         # Optional FP32 lm_head projection (decode lane always prepares it when lm_head is given).
+         self.logits_rounded: torch.Tensor | None = None
++        self.logits_shortlist: int | None = None
+         if lm_head is not None:
+             local_vocab = _lm_head_out_features(lm_head)
++            full_vocab = config.local_vocab_size(shard)
++            if not 0 < local_vocab <= full_vocab:
++                raise ValueError(f"MTP draft vocabulary {local_vocab} must lie in (0, {full_vocab}]")
+             logits_dtype = torch.float32 if config.unemb_logits_in_fp32 else torch.bfloat16
+-            self.logits = torch.zeros((rows, local_vocab), dtype=logits_dtype, device=device)
++            self.logits = torch.zeros((rows, full_vocab), dtype=logits_dtype, device=device)
++            proj_out = self.logits if local_vocab == full_vocab else self.logits[:, :local_vocab]
++            if local_vocab < full_vocab:
++                self.logits_shortlist = local_vocab
+             from hyperflare_recipes.components.bf12_csr import (
+                 BF12CSRProjection,
+                 is_bf12_csr_weight,
+@@ -1879,7 +1886,7 @@ class _MTPLane(_MTPCacheWriteLane):
+                 ) = UnquantizedProjection(
+                     self.output_hidden,
+                     lm_head,
+-                    self.logits,
++                    proj_out,
+                     session=session,
+                     name=f"{name}.lm_head",
+                 )
+@@ -1887,7 +1894,7 @@ class _MTPLane(_MTPCacheWriteLane):
+                 self.lm_head_proj = BF12CSRProjection(
+                     self.output_hidden,
+                     lm_head,
+-                    self.logits,
++                    proj_out,
+                     session=session,
+                     name=f"{name}.lm_head",
+                 )
+@@ -1896,7 +1903,7 @@ class _MTPLane(_MTPCacheWriteLane):
+                 self.lm_head_proj = WidenedQuantizedProjection(
+                     self.output_hidden,
+                     lm_head,
+-                    self.logits,
++                    proj_out,
+                     session=session,
+                     name=f"{name}.lm_head",
+                     activation_mode="a16",
+@@ -1907,7 +1914,7 @@ class _MTPLane(_MTPCacheWriteLane):
+                 self.lm_head_proj = QuantizedProjection(
+                     self.output_hidden,
+                     lm_head,
+-                    self.logits,
++                    proj_out,
+                     session=session,
+                     name=f"{name}.lm_head",
+                     activation_mode="a16",
+@@ -2727,6 +2734,8 @@ class _MTPLane(_MTPCacheWriteLane):
+         )
+ 
+         if compute_logits and self.lm_head_proj is not None:
++            if self.logits_shortlist is not None:
++                self.logits[:, self.logits_shortlist :].fill_(float("-inf"))
+             self.lm_head_proj(self.output_hidden)
+ 
+ 
+diff --git a/hyperflare_recipes/recipes/mistral5/recipe.py b/hyperflare_recipes/recipes/mistral5/recipe.py
+index 504b24f3be8e2e0a0a43cb12c08c0278fe05d66e..2518457daa76c4031f328b64e85c1e0eff3ffa56 100644
+--- a/hyperflare_recipes/recipes/mistral5/recipe.py
++++ b/hyperflare_recipes/recipes/mistral5/recipe.py
+@@ -124,25 +124,31 @@ def tiered_model_tag(*, dim: int | None = None, checkpoint: Checkpoint | None =
+     return "mistral5-flash" if is_flash else "mistral5"
+ 
+ 
+-def _nvfp4_draft_head_bytes(world_size: int, *, hidden_size: int = _NANO_HIDDEN_SIZE) -> int:
++def _nvfp4_draft_head_bytes(
++    world_size: int, *, hidden_size: int = _NANO_HIDDEN_SIZE, vocab_size: int = _VOCAB_SIZE
++) -> int:
+     """Per-rank persistent NVFP4 draft head bytes (4-bit values, 128-padded swizzled E4M3 scales, FP32 gain)."""
+-    local_rows = _VOCAB_SIZE // world_size
++    local_rows = vocab_size // world_size
+     scale_rows = -(-local_rows // 128) * 128
+     scale_cols = -(-(hidden_size // 16) // 4) * 4
+     return local_rows * (hidden_size // 2) + scale_rows * scale_cols + 4
+ 
+ 
+-def _mxfp8_draft_head_bytes(world_size: int, *, hidden_size: int = _NANO_HIDDEN_SIZE) -> int:
++def _mxfp8_draft_head_bytes(
++    world_size: int, *, hidden_size: int = _NANO_HIDDEN_SIZE, vocab_size: int = _VOCAB_SIZE
++) -> int:
+     """Per-rank persistent MXFP8 draft head bytes (E4M3 values plus row-major and MMA-swizzled UE8M0 scales)."""
+-    local_rows = _VOCAB_SIZE // world_size
++    local_rows = vocab_size // world_size
+     return mxfp8_packed_bytes(local_rows, hidden_size)
+ 
+ 
+-def _draft_head_bytes(fmt: str, world_size: int, *, hidden_size: int = _NANO_HIDDEN_SIZE) -> int:
++def _draft_head_bytes(
++    fmt: str, world_size: int, *, hidden_size: int = _NANO_HIDDEN_SIZE, vocab_size: int = _VOCAB_SIZE
++) -> int:
+     if fmt == "nvfp4":
+-        return _nvfp4_draft_head_bytes(world_size, hidden_size=hidden_size)
++        return _nvfp4_draft_head_bytes(world_size, hidden_size=hidden_size, vocab_size=vocab_size)
+     if fmt == "mxfp8":
+-        return _mxfp8_draft_head_bytes(world_size, hidden_size=hidden_size)
++        return _mxfp8_draft_head_bytes(world_size, hidden_size=hidden_size, vocab_size=vocab_size)
+     raise ValueError(f"unsupported Mistral 5 draft head quantization format: {fmt!r}")
+ 
+ 
+@@ -590,11 +596,12 @@ class LMHeadQuantizationParameters(ParameterGroup):
+     lm_head_quantization: str | None = param(
+         None,
+         flag="--lm-head-quantization",
+-        choices=("bf12",),
++        choices=("bf12", "mxfp8", "nvfp4"),
+         scope=ParameterScope.TARGET_WEIGHT,
+         default_label="checkpoint precision",
+         help="losslessly pack lm_head into bit-exact BF12 + CSR storage on SM120/SM121;"
+-        " saves ~380 MiB / world_size and accelerates bandwidth-bound vocabulary projection",
++        " saves ~380 MiB / world_size and accelerates bandwidth-bound vocabulary projection."
++        " mxfp8 (-720 MiB) and nvfp4 (-1104 MiB) are lossy quantizations with FP32 widened logits",
+         status_label=lambda v: f"lm_head {v}" if v else None,
+     )
+ 
+@@ -646,6 +653,27 @@ class Mistral5Parameters(RecipeParameters):
+         default_speculative_token_capacity=8,
+     )
+     localspark: LocalSparkParameters = LocalSparkParameters()
++    draft_vocab_size: int | None = param(
++        None,
++        flag="--draft-vocab-size",
++        metavar="N",
++        value_type=int,
++        min_value=128,
++        requires_speculation=True,
++        group="advanced options",
++        scope=ParameterScope.DRAFT_WEIGHT,
++        default_label="full 262144",
++        help="restrict quantized MTP draft head to the leading N Tekken tokens while verifying full 262144",
++        status_label=lambda v: f"draft vocab {v}" if v else None,
++    )
++    sm121_full_moe: bool = param(
++        False,
++        flag="--sm121-full-moe",
++        group="advanced options",
++        scope=ParameterScope.DEPLOYMENT,
++        help="give persistent b12x routed MoE all 48 SMs on SM121 TP=1 instead of reserving 12 SMs",
++        status_label=lambda v: "SM121 full MoE" if v else None,
++    )
+ 
+     def __post_init__(self) -> None:
+         if type(self.mixed_prefill) is MixedPrefillParameters:
+@@ -669,6 +697,13 @@ class Mistral5Parameters(RecipeParameters):
+ 
+     def validate(self, context: ParameterContext) -> None:
+         super().validate(context)
++        if self.draft_vocab_size is not None:
++            if self.draft_quantization.draft_head_quantization is None:
++                raise UsageError("--draft-vocab-size requires --draft-head-quantization")
++            if context.world_size is not None and context.world_size != 1:
++                raise UsageError("--draft-vocab-size is only supported on TP=1")
++            if self.draft_vocab_size > _VOCAB_SIZE or self.draft_vocab_size % 128 != 0:
++                raise UsageError(f"--draft-vocab-size must be a 128-aligned integer <= {_VOCAB_SIZE}")
+         if self.steering_sidecar is not None:
+             sidecar_path = Path(self.steering_sidecar).expanduser()
+             if not sidecar_path.is_file():
+@@ -749,8 +784,16 @@ class Mistral5Parameters(RecipeParameters):
+         hidden_size = _FLASH_HIDDEN_SIZE if is_flash else _NANO_HIDDEN_SIZE
+         spec_active = self.speculation is not None and self.speculation.draft_tokens > 0
+         fmt = self.draft_quantization.draft_head_quantization
++        draft_rows = self.draft_vocab_size or _VOCAB_SIZE
+         if fmt is not None and spec_active and context.world_size is not None:
+-            weights_bytes += _draft_head_bytes(fmt, context.world_size, hidden_size=hidden_size)
++            weights_bytes += _draft_head_bytes(
++                fmt, context.world_size, hidden_size=hidden_size, vocab_size=draft_rows
++            )
++        if self.lm_head_quantization.lm_head_quantization in ("mxfp8", "nvfp4") and context.world_size is not None:
++            bf16_lm = (_VOCAB_SIZE // context.world_size) * hidden_size * 2
++            weights_bytes -= bf16_lm - _draft_head_bytes(
++                self.lm_head_quantization.lm_head_quantization, context.world_size, hidden_size=hidden_size
++            )
+         if (
+             self.gdp_quantization.gdp_quantization == "mxfp8"
+             and context.world_size is not None
+diff --git a/hyperflare_recipes/recipes/mistral5/weights.py b/hyperflare_recipes/recipes/mistral5/weights.py
+index d06dd46dac8e83e1382600442ad8aac9701f499e..b5eebfe97ef9a6f6c358450c88174df93e184cec 100644
+--- a/hyperflare_recipes/recipes/mistral5/weights.py
++++ b/hyperflare_recipes/recipes/mistral5/weights.py
+@@ -433,6 +433,7 @@ class Mistral5Weights:
+     allocated_bytes: int
+     steering: SteeringSidecarV2 | None = None
+     mapped_host_bytes: int = 0
++    sm121_full_moe: bool = False
+ 
+     @classmethod
+     def load(
+@@ -446,6 +447,8 @@ class Mistral5Weights:
+         draft_head_quantization: str | None = None,
+         gdp_quantization: str | None = None,
+         lm_head_quantization: str | None = None,
++        draft_vocab_size: int | None = None,
++        sm121_full_moe: bool = False,
+         steering_sidecar: str | Path | None = None,
+         tiered_packer: TieredExpertExtentPacker | None = None,
+         host_allocator: HostWeightAllocator | None = None,
+@@ -461,11 +464,16 @@ class Mistral5Weights:
+             )
+         if gdp_quantization not in (None, "mxfp8"):
+             raise ValueError(f"gdp_quantization must be None or 'mxfp8', got {gdp_quantization!r}")
+-        if lm_head_quantization not in (None, "bf12"):
++        if lm_head_quantization not in (None, "bf12", "mxfp8", "nvfp4"):
+             raise ValueError(
+-                f"lm_head_quantization must be None or 'bf12', got {lm_head_quantization!r}"
++                f"lm_head_quantization must be None, 'bf12', 'mxfp8', or 'nvfp4', got {lm_head_quantization!r}"
+             )
+         load_mtp = bool(include_mtp and manifest.config.mtp is not None)
++        if draft_vocab_size is not None:
++            if shard.world_size != 1 or draft_head_quantization is None:
++                raise ValueError("draft_vocab_size requires TP=1 and quantized draft_head_quantization")
++            if not 128 <= draft_vocab_size <= manifest.config.vocab_size or draft_vocab_size % 128 != 0:
++                raise ValueError(f"draft_vocab_size must be a 128-aligned integer in [128, {manifest.config.vocab_size}]")
+         if draft_head_quantization is not None and not load_mtp:
+             raise ValueError("draft_head_quantization requires include_mtp=True and an MTP-enabled config")
+         before = allocated_tensor_bytes(device)
+@@ -490,7 +498,7 @@ class Mistral5Weights:
+                     if load_mtp and draft_head_quantization is not None:
+                         mtp_norm = loader.load_tensor("mtp_norm.weight", temporary=True)
+                         draft_head = _quantize_draft_head(
+-                            raw_lm_head,
++                            raw_lm_head if draft_vocab_size is None else raw_lm_head[:draft_vocab_size],
+                             draft_head_quantization,
+                             norm_weight=mtp_norm,
+                         )
+@@ -499,8 +507,8 @@ class Mistral5Weights:
+                         raw_lm_head, group=group if shard.world_size > 1 else None
+                     )
+                     del raw_lm_head
+-                else:
+-                    lm_head = loader.load_lm_head()
++            if lm_head_quantization != "bf12":
++                raw_lm_head = loader.load_lm_head(temporary=lm_head_quantization is not None)
+             if lm_head_quantization == "bf12" and torch.device(device).type == "cuda":
+                 gc.collect()
+                 torch.cuda.empty_cache()
+@@ -551,7 +559,7 @@ class Mistral5Weights:
+                                 draft_head
+                                 if draft_head is not None
+                                 else _quantize_draft_head(
+-                                    lm_head,
++                                    raw_lm_head if draft_vocab_size is None else raw_lm_head[:draft_vocab_size],
+                                     draft_head_quantization,
+                                     norm_weight=mtp.norm,
+                                 )
+@@ -559,6 +567,14 @@ class Mistral5Weights:
+                         )
+             else:
+                 mtp = None
++            if lm_head_quantization != "bf12":
++                with transient_storage_context(core_storage):
++                    lm_head = (
++                        raw_lm_head
++                        if lm_head_quantization is None
++                        else _quantize_draft_head(raw_lm_head, lm_head_quantization, norm_weight=norm)
++                    )
++                del raw_lm_head
+         steering = (
+             SteeringSidecarV2.load(
+                 steering_sidecar,
+@@ -582,6 +598,7 @@ class Mistral5Weights:
+             allocated_bytes=allocated_tensor_bytes(device) - before,
+             steering=steering,
+             mapped_host_bytes=loader.mapped_host_bytes,
++            sm121_full_moe=bool(sm121_full_moe),
+         )
+ 
+ 

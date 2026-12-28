@@ -2,34 +2,36 @@
 
 Single-GPU local launcher, signed core exporter, and qualification suite for serving [`synthetic0x/NemoChonk-Nano-95B-A7B-Heretic`](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic/tree/10de1c683c072e9aa50965cd629faad8e1e76a1c) on one **NVIDIA DGX Spark (GB10 / SM121, GPU 0)** behind an OpenAI-compatible loopback endpoint (`http://127.0.0.1:8888/v1`).
 
-`scripts/prepare.sh` and `./start.sh` bootstrap an isolated build tree from pinned `NVIDIA/hyperflare-inference` and `local-inference-lab/hyperflare-recipes` commits, verify all checkpoint shard sizes and SHA-256 digests against [`requirements/model.json`](requirements/model.json), export and locally sign a GPU-specific core via Ignition, and serve it with native Rust `flare`.
+This repository is an instance of the private [`Actu4l-Human/hyperflare-template`](https://github.com/Actu4l-Human/hyperflare-template). Everything outside `model/` and the four root documents (`README.md`, `AGENTS.md`, `.env.example`, `BENCHMARKS.md` if added) is the template's **core**: the launcher (`start.sh`, `stop.sh`, `scripts/`), the toolchain and clients (`tools/`), the shared patches (`patches/`), the exporter lock (`requirements/`) and CI. `template.lock` pins every core file by SHA-256; never edit core files here (see [Updating the core](#updating-the-core)). `model/` holds the NemoChonk pack: pins and patch stacks (`model/stack.json`), the checkpoint pin (`model/checkpoint.json`), the profiles and launch hooks (`model/config.sh`, `model/prepare.sh`, `model/launch.py`), the recipe patches, and the benchmark and qualification tools.
+
+`scripts/prepare.sh` and `./start.sh` install the exporter and Flare from the pinned `NVIDIA/hyperflare-inference` and `local-inference-lab/hyperflare-recipes` commits under `work/tools`, verify all checkpoint file sizes and SHA-256 digests against [`model/checkpoint.json`](model/checkpoint.json), export and locally sign a GPU-specific core via Ignition, and serve it with native Rust `flare`.
+
+> **Runtime change, requalification needed.** The earlier launcher served cores with stock Flare built from Hyperflare v0.7.10 pins. This layout serves with the template's patched Flare 0.7.11 runtime (`runtime.patches` in `model/stack.json`: attachment vision cache, turn retention and upstream scheduler fixes) and exports with recipes `99bb1183`. Every core is exported again, and the measurements below were taken on the earlier launcher and pins as each section states. Rerun the qualification suite and the benchmarks you rely on before replacing a working deployment.
 
 Review the model license, publisher fingerprint, and usage terms in your terminal on first launch.
 
 ## Hardware & Software Prerequisites
 
-- **Host hardware:** NVIDIA DGX Spark with a **GB10 (`sm_121`, compute capability `12.1`)** on GPU 0 (`linux` / `aarch64`), an idle GPU (`--memory-limit 100G` with `[memory] reserve = "8G"`), and disk space for ~63.3 GB of safetensors shards plus the compiled core, build dependencies, staging directories, and caches.
-- **OS & Python:** Linux ARM64 (`aarch64`) with the system `python3`, version **3.12 or newer**. The launcher and benchmarks need only its standard library. The exporter runs on its own CPython 3.12: before the first export, the pinned uv downloads it into `$STATE_DIR/build/<BUILD_ID>/python` and rejects an archive whose SHA-256 differs from the one built into that uv release. For this step uv ignores the user-level uv configuration, including a global Python pin.
-- **CUDA & native build tools:**
-  - CUDA 13.x toolkit (`CUDA_HOME`, default `/usr/local/cuda`) including `nvcc` and **CUPTI** headers/libraries (`cupti.h` and `libcupti.so`).
-  - Rust 1.88+ (`cargo`, `rustc`), `git`, `nvidia-smi`, `cmake`, `ninja`, `pkg-config`, `protoc`, `c++`, `make`, plus `libssl-dev` and `liburing-dev`.
-  - Note: `--plan` mode (`scripts/prepare.sh --plan`) checks host architecture, the system Python version, `git`, `nvidia-smi` (GB10 SM121), and Hugging Face checkpoint/tensor metadata without compiling the exporter or downloading the 63 GB weight shards.
+- **Host hardware:** NVIDIA DGX Spark with a **GB10 (`sm_121`, compute capability `12.1`)** on GPU 0 (`linux` / `aarch64`), an idle GPU (`--memory-limit 100G` when serving, `[memory] reserve = "8G"` in the export config), and disk space for ~63.3 GB of safetensors shards plus the compiled core, build dependencies, staging directories, and caches.
+- **OS & Python:** Linux ARM64 (`aarch64`) with the system `python3`, version **3.12 or newer**. The launcher and benchmarks need only its standard library. The exporter runs on its own pinned CPython 3.12 (`exporter_python` in `model/stack.json`), installed under `work/tools` with the template's `requirements/uv.lock`.
+- **CUDA & native build tools:** CUDA 13.x toolkit (`CUDA_HOME`, default `/usr/local/cuda`) including `nvcc` and **CUPTI**, Rust, and the native build packages. `./start.sh` checks the Spark prerequisites before the first build and names anything missing.
+- **Checkpoint metadata without weights:** [`model/tools/plan_checkpoint.py`](model/tools/plan_checkpoint.py) replaces `scripts/prepare.sh --plan`. Run it with an exporter Python once the exporter is installed: it checks the non-weight files, the shard index against the Mistral 5 recipe, the `nemochonk-heretic` recipe alias, and (online) the Hub shard sizes, LFS digests and tensor headers, without downloading the 63 GB weight shards.
 
 ## Quick Start
 
 ```bash
 # Optional: copy and customize literal KEY=value overrides
-cp .env.example .env
-chmod 600 .env
+install -m 600 .env.example .env
 
-# 1. Preview resolved Ignition export and Flare serve commands (no writes or downloads)
+# 1. Preview the resolved Ignition export and Flare serve commands (no writes or downloads)
 ./start.sh --dry-run
+DRY_RUN=1 scripts/prepare.sh
 
-# 2. Optional preflight: check GB10 and remote/cached checkpoint tensor metadata without weights
-./scripts/prepare.sh --plan
-
-# 3. Build exporter + Flare, export & sign the core (if missing), and serve on 127.0.0.1:8888
+# 2. Install the exporter + Flare, export & sign the core (if missing), and serve on 127.0.0.1:8888
 ./start.sh
+
+# 3. Optional: check checkpoint metadata and Hub tensor headers with the installed exporter
+work/tools/exporter-0.7.11-gb10/venv/bin/python model/tools/plan_checkpoint.py
 ```
 
 In a second terminal, query the OpenAI-compatible chat endpoint and stop the managed server when finished:
@@ -46,29 +48,32 @@ curl -fsS http://127.0.0.1:8888/v1/chat/completions \
     "max_tokens": 1024
   }'
 
-# Gracefully stop the managed Flare server (verifies PID, binary, and server.lock via pidfd)
+# Gracefully stop the managed Flare server, retaining the prepared core
 ./stop.sh
 ```
 
 To export a signed core ahead of time without starting the HTTP server:
 
 ```bash
-./scripts/prepare.sh
+scripts/prepare.sh
+FLARE_PROFILE=draft-slim-head scripts/prepare.sh
 ```
+
+`./start.sh restart` replaces a running server whose settings changed; `./start.sh --parallel N` overrides `PARALLEL` for one launch.
 
 ## Serving & Export Profiles
 
-Select a profile via `--profile <name>` on `./start.sh` / `./scripts/prepare.sh` or `FLARE_PROFILE=<name>` in `.env`. Profiles sharing the same `Export` definition reuse one signed core; profiles with distinct export flags or GB10 recipe overlays produce separate core markers (`$STATE_DIR/core-<digest>`).
+Select a profile with `FLARE_PROFILE=<name>` in `.env` or the environment. Profiles sharing the same `Export` definition reuse one signed core; profiles with distinct export flags or GB10 recipe patches produce separate core records (`$STATE_DIR/core-<release>-<digest>.path`). The digest covers the release, the checkpoint pin, every export argument, the exporter's engine patches, lock and recipe patch stack, and the SHA-256 of any steering sidecar or MTP overlay. `model/launch.py` holds the table.
 
 | Profile | Core family | Max MTP drafts | Verification | Export & kernel details |
 |---|---|---:|---|---|
 | `gdp-fast-packed` (default) | `GDP_FAST_PACKED` | 3 | `adaptive` | Recommended GB10 speed & memory profile: `gdp-fast` + `--packed-prefill`, which prefills several text prompts of up to 512 tokens each in one pass. Against `gdp-fast`, first tokens arrive 29% sooner at 16 clients and concurrent one-token scoring requests finish about 1.5 times faster, with no measurable change in total output. A 3,866-token prompt waited 8% longer for its first token at 16 clients, and the core loads 0.7 GiB more ([results](#packed-and-mixed-prefill)). It does not take `MTP_LOCAL_WINDOW`. |
 | `gdp-fast` | `GDP_FAST` | 3 | `adaptive` | `gdp-fast-packed` without `--packed-prefill`: `--sm121-full-moe` + MXFP8 target GDP & `--lm-head-quantization mxfp8` + `--draft-vocab-size 65536` NVFP4 draft shortlist (lossy GDP & LM head) |
-| `draft-slim-head` | `DRAFT_SLIM_HEAD` | 3 | `adaptive` | Lossless-target profile on the `pin-bump` branch: `draft-fast` + upstream `--lm-head-quantization bf12` (recipes #552, bit-exact BF12 + CSR LM head). Not yet benchmarked against `draft-fast` on these pins. |
+| `draft-slim-head` | `DRAFT_SLIM_HEAD` | 3 | `adaptive` | Lossless-target profile: `draft-fast` + upstream `--lm-head-quantization bf12` (recipes #552, bit-exact BF12 + CSR LM head). Not yet benchmarked against `draft-fast` on these pins. |
 | `draft-fast` | `DRAFT_FAST` | 3 | `adaptive` | Lossless-target profile without slim layouts: original target weights + `--sm121-full-moe` + `--draft-vocab-size 65536` NVFP4 draft shortlist. The target still verifies against all 262,144 tokens. |
 | `draft` | `DRAFT` | 3 | `adaptive` | Original target weights with `--draft-head-quantization nvfp4` (7-draft export capacity) |
 | `draft-slim` | `DRAFT_SLIM` | 3 | `adaptive` | Experimental: `draft-fast` + `--gdp-quantization slim12`, a lossless 12-bit layout for GDP `wqkv_gate` read by a Triton kernel in decode graphs of up to 16 rows ([details](#lossless-12-bit-storage-experimental)) |
-| `draft-slim-all` | `DRAFT_SLIM_ALL` | 3 | `adaptive` | Experimental: both slim12 layouts (GDP `wqkv_gate` and LM head) |
+| `draft-slim-all` | `DRAFT_SLIM_ALL` | 3 | `adaptive` | Experimental: slim12 GDP `wqkv_gate` + upstream bf12 LM head |
 | `control` | `CONTROL` | 3 | `adaptive` | Stock reference baseline: original target and draft head (`--mtp-draft-tokens 3 --include-no-mtp`) |
 | `native` | `CONTROL` | 0 | `adaptive` | Non-speculative serving on the `CONTROL` core |
 | `short` | `CONTROL` | 1 | `adaptive` | 1 MTP draft token on the `CONTROL` core |
@@ -77,73 +82,113 @@ Select a profile via `--profile <name>` on `./start.sh` / `./scripts/prepare.sh`
 | `gdp` | `GDP` | 3 | `adaptive` | NVFP4 draft head + `--gdp-quantization mxfp8` (lossy target GDP) |
 | `gdp-deep` | `GDP` | 7 | `adaptive` | 7 MTP draft tokens on the `GDP` core |
 | `gdp-fixed` | `GDP` | 3 | `fixed` | Experimental: disables adaptive verification on `GDP` |
-| `gdp-aware` | `GDP` | 3 | `aware` | Experimental: reuses `GDP` core with a separate patched `flare` binary (`mtp_adaptive_verification_alpha = "2:1,4:0.75"`) |
-| `gdp-sm121` | `GDP_SM121` | 3 | `adaptive` | Experimental GB10 overlay: `--sm121-full-moe` (all 48 SMs on GB10 TP=1) |
+| `gdp-aware` | `GDP` | 3 | `aware` | Experimental: reuses the `GDP` core with a lab `flare` binary (`mtp_adaptive_verification_alpha = "2:1,4:0.75"`) that you build and pass as `FLARE_BIN` ([below](#experimental-gdp-aware-runtime)) |
+| `gdp-sm121` | `GDP_SM121` | 3 | `adaptive` | Experimental GB10 patches: `--sm121-full-moe` (all 48 SMs on GB10 TP=1) |
 
-- **All 48 SMs for every core:** On R580 drivers the pinned Ignition reserves 8 of GB10's 48 SMs for a GPU KV-cache codec at export, and b12x then tunes every kernel for 40 SMs. Serving never enables GPU KV compression, so every export passes `--no-gpu-kv-codec` from the still-open [hyperflare-inference #1302](https://github.com/NVIDIA/hyperflare-inference/pull/1302), applied from `patches/ignition-no-gpu-kv-codec.diff` to a temporary copy of Ignition. On `gdp-fast` this raised prefill from 5,259 to 5,695 tok/s at 32K (+8.3%) and from 5,160 to 5,504 tok/s at 128K (+6.7%), 3 runs each with no overlap. Decode stayed within run-to-run noise at 1 to 16 clients over 5 rounds. Teacher-forced drift against lossless `draft-fast` stayed in the `gdp-fast` band: mean KL 0.0112 against 0.0105, with 52 of 57 prompts above the 0.0073 rerun floor in both. The text and vision checks scored 33/35 and 16/16, against 34/35 and 14/16 for the old core. Cores exported before this change no longer match; run `./scripts/prepare.sh --profile <name>` once per profile you use. Receipts: `receipts/codec-20261224-045555/`.
-- **Default profile:** `gdp-fast-packed` replaced `gdp-fast` as the default. It adds `--packed-prefill` to the `gdp-fast` export, so an existing install exports one more core on its next `./start.sh`. With `PREPARE=0`, run `./scripts/prepare.sh` once first. Set `FLARE_PROFILE=gdp-fast` to keep the earlier core, for example with `MTP_LOCAL_WINDOW`, which packed prefill does not take.
-- **Diagnostic greedy core:** Passing `--greedy` to `./start.sh` or `./scripts/prepare.sh` exports a separate `top_k=1` core via an isolated temporary recipe overlay without modifying the normal sampled core.
-- **Server-wide thinking budget:** Passing `--thinking-budget N` (`0..32768`, overriding `THINKING_BUDGET`) to `./start.sh` configures `thinking_token_budget` in `config.toml` so reasoning traces exceeding `N` tokens force `[/THINK]` and leave headroom for the final answer within `max_tokens`.
-- **Vision slots & kernel search effort:** `--image-concurrency N` (`1..4`, overriding `IMAGE_CONCURRENCY`) controls active Pixtral vision slots in the exported core; `--autotune-effort {off,default,audit}` (overriding `AUTOTUNE_EFFORT`) selects Ignition's kernel search effort.
-- **LocalSpark MTP overlays & Schema-v2 steering sidecars:** `--mtp-overlay PATH` (optional `--mtp-local-window W` in `16..65536`) and `--steering-sidecar PATH` validate and hash external safetensors digests directly into the core marker. The bundled generators (`tools/distill_mtp.py distill`, `tools/steering.py extract`) are experimental approximations; on GB10 neither produced an overlay or sidecar worth enabling by default.
+Each profile selects an exporter with its recipe patch stack (`exporter.variants` in `model/stack.json`, applied in order to the pinned recipes):
+
+| Exporter variant | Recipe patches (`model/patches/nemochonk-recipes-*.patch`) | Profiles |
+|---|---|---|
+| `base` | `heretic` | `control`, `native`, `short`, `draft`, `deep`, `draft-fixed`, `gdp`, `gdp-deep`, `gdp-fixed`, `gdp-aware` |
+| `gb10` | `heretic`, `gb10` | `gdp-sm121`, `gdp-fast`, `gdp-fast-packed`, `draft-fast`, `draft-slim-head` |
+| `gb10-slim` | `heretic`, `gb10`, `slim` | `draft-slim`, `draft-slim-all` |
+| `greedy`, `gb10-greedy`, `gb10-slim-greedy` | the same stack + `greedy` | any profile with `GREEDY=1` |
+
+The `heretic` patch adds the recipe alias `nemochonk-heretic` (the pinned Heretic revision, its stored size and served name) and gives the GB10 planner the host's live free memory, so the stock `ignition export nemochonk-heretic` resolves the verified snapshot from `[paths] hub_cache`. [`model/scripts/build_recipe_patches.py`](model/scripts/build_recipe_patches.py) regenerates all four patches from a recipes checkout at the pinned commit (`--check` compares without writing).
+
+- **All 48 SMs for every core:** On R580 drivers the pinned Ignition reserves 8 of GB10's 48 SMs for a GPU KV-cache codec at export, and b12x then tunes every kernel for 40 SMs. Serving never enables GPU KV compression, so every export passes `--no-gpu-kv-codec` from the still-open [hyperflare-inference #1302](https://github.com/NVIDIA/hyperflare-inference/pull/1302), now applied to the managed exporter's Ignition by the core patch `patches/hyperflare-no-gpu-kv-codec.patch`. On `gdp-fast` this raised prefill from 5,259 to 5,695 tok/s at 32K (+8.3%) and from 5,160 to 5,504 tok/s at 128K (+6.7%), 3 runs each with no overlap. Decode stayed within run-to-run noise at 1 to 16 clients over 5 rounds. Teacher-forced drift against lossless `draft-fast` stayed in the `gdp-fast` band: mean KL 0.0112 against 0.0105, with 52 of 57 prompts above the 0.0073 rerun floor in both. The text and vision checks scored 33/35 and 16/16, against 34/35 and 14/16 for the old core. Receipts: `receipts/codec-20261224-045555/`.
+- **Default profile:** `gdp-fast-packed` replaced `gdp-fast` as the default. It adds `--packed-prefill` to the `gdp-fast` export. With `PREPARE=0`, run `scripts/prepare.sh` once first. Set `FLARE_PROFILE=gdp-fast` to keep the earlier core, for example with `MTP_LOCAL_WINDOW`, which packed prefill does not take.
+- **Diagnostic greedy core:** `GREEDY=1` exports a separate `top_k=1` core from the `*-greedy` exporter variant without modifying the normal sampled core. Fresh runs can still produce different token sequences.
+- **Server-wide thinking budget:** `THINKING_BUDGET=N` (`0..32768`) sets `thinking_token_budget` in `$STATE_DIR/server.toml`, which the launcher passes to Flare with `--config`, so reasoning traces exceeding `N` tokens force `[/THINK]` and leave headroom for the final answer within `max_tokens`. A changed value needs `./start.sh restart`.
+- **Vision slots & kernel search effort:** `IMAGE_CONCURRENCY` (`1..4`) controls active Pixtral vision slots in the exported core; `AUTOTUNE_EFFORT` (`off`, `default` or `audit`) selects Ignition's kernel search effort.
+- **LocalSpark MTP overlays & Schema-v2 steering sidecars:** `MTP_OVERLAY=PATH` (optional `MTP_LOCAL_WINDOW=W` in `16..65536`) and `STEERING_SIDECAR=PATH` are validated, and their SHA-256 digests select the core record. Paths must be absolute, because the launcher runs from the checkout. The bundled generators (`model/tools/distill_mtp.py distill`, `model/tools/steering.py extract`) are experimental approximations; on GB10 neither produced an overlay or sidecar worth enabling by default.
+- **Matching cores:** On start, the launcher compares the core's recorded preparation flags (`flare inspect`) with the selected profile and refuses a core exported for another profile, for example a `FLARE_CORE` from `gdp-fast-packed` with `FLARE_PROFILE=gdp-fast`.
+
+### Experimental `gdp-aware` runtime
+
+The pinned Flare CLI retired `--mtp-adaptive-verification-alpha`, so `gdp-aware` needs a Flare built with [`model/patches/nemochonk-flare-aware.patch`](model/patches/nemochonk-flare-aware.patch), which sets `mtp_adaptive_verification_alpha = "2:1,4:0.75"` in `flare-cli/src/main.rs`. The launcher does not build it; `scripts/check-patches.py` checks that it applies on top of the runtime patch stack (`lab.runtime.aware`). Build `flare-cli` from the pinned engine commit with the `runtime.patches` of `model/stack.json` and this patch applied, then serve with `FLARE_PROFILE=gdp-aware FLARE_BIN=/absolute/path/to/flare`. It uses the same core as `gdp`.
 
 ## Configuration (`.env`)
 
-`.env` is parsed strictly as literal `KEY=value` lines (no quotes, shell expansion, or unknown keys). Exported environment variables take precedence over `.env`.
+`.env` is read as literal `KEY=value` data, never as shell code; unknown keys are refused. Exported environment variables take precedence over `.env`. The template core's keys (`HOST`, `PORT`, `CONTEXT`, `PARALLEL`, the cache, path and timeout settings) are documented in [`.env.example`](.env.example); `model/env-keys.txt` lists the NemoChonk keys.
 
 | Variable | Default | Allowed values / notes |
 |---|---|---|
 | `FLARE_PROFILE` | `gdp-fast-packed` | Any profile in the table above (`gdp-fast` is the same export without `--packed-prefill`; `draft` keeps original unquantized target weights; `control` is stock reference) |
-| `PORT` | `8888` | `1..65535` (binds strictly to `127.0.0.1` with `--no-advertise`) |
-| `PARALLEL` | `16` | `1..16` concurrent requests (`--max-concurrency`). `1..4` share a 4-slot core; higher values export a core with that many slots. On GB10, 16 slots raised total output at 16 clients from 98.5 to 156.5 tok/s with no measurable change at 1 to 4 clients (5 rounds, `tools/bench_load.py`). Each request then decodes at about 12 tok/s. |
+| `GREEDY` | `0` | `1` exports and serves the separate `top_k=1` diagnostic core |
+| `HOST`, `PORT` | `127.0.0.1`, `8888` | Port `1..65535`, always with `--no-advertise`. `HOST=0.0.0.0` requires `FLARE_API_KEY_FILE`. |
+| `PARALLEL` | `16` | `1..16` concurrent requests (`--max-concurrency`). `1..4` share a 4-slot core; higher values export a core with that many slots. On GB10, 16 slots raised total output at 16 clients from 98.5 to 156.5 tok/s with no measurable change at 1 to 4 clients (5 rounds, `model/tools/bench_load.py`). Each request then decodes at about 12 tok/s. |
 | `IMAGE_CONCURRENCY` | `2` | `1..4` active Pixtral vision slots (`--image-concurrency`). Changing this setting requires a separate export. |
 | `AUTOTUNE_EFFORT` | `default` | `off`, `default`, or `audit` (`--autotune-effort`) |
-| `CONTEXT` | `1048576` | `4096..4194304` shared KV cache tokens (`--kv-cache-limit`); per-request model max is `1,048,576` (256K recommended ceiling for unassisted exact needle retrieval) |
-| `PREFIX_CACHE_GIB` | `8` | `0..8` GiB host copy of prefix checkpoints evicted from GPU continuation slots (`--prefix-cache-memory`; `0` disables). With 8 unrelated 8K requests between turns, `8` kept 99.8% of later-turn prompt tokens reusable after the client dropped earlier reasoning, against 66.5% with `0`, and cut later-turn wall time by 43% (`tools/bench_multiturn.py`; 2 runs per setting on the previous pins, 1 run on the current pins). |
-| `PREFIX_WORK_PERCENT` | `25` | `0..100` (`scheduler_checkpoint_extra_work_fraction = N / 100`; `25` snapshots shared system prompts across 4096-token prefill chunks) |
-| `SCHEDULER_POLICY` | `balanced` | `balanced`, `interactive`, or `throughput` |
-| `SCHEDULER_COST_CACHE` | `1` | `0` or `1`. Flare saves per-graph timings in `~/.cache/flare/scheduler-costs` and reloads them as scheduler priors on the next start. `0` passes `--no-scheduler-cost-cache`, so a run neither reads nor updates them. It changes serving only and reuses the same core. Without saved timings a `tools/bench_openai.py` visit spent 1.7 to 1.9% of its graph execution time on scheduler discovery runs on `gdp-fast`; with them it had at most one discovery run. |
-| `THINKING_BUDGET` | `0` | `0..32768` (`0` disables; `>0` sets `thinking_token_budget` in `config.toml`, e.g. `3584` under `4096` `max_tokens`) |
-| `MTP_OVERLAY` | *(unset)* | Optional path to a validated Mistral 5 LocalSpark `--mtp-overlay` `.safetensors` |
+| `CONTEXT` | `1048576` | `1..1048576` shared KV cache tokens (`--kv-cache-limit`); per-request model max is `1,048,576` (256K recommended ceiling for unassisted exact needle retrieval) |
+| `PREFIX_CACHE_GIB` | `8` | `0..8` GiB host copy of prefix checkpoints evicted from GPU continuation slots (`--prefix-cache-memory`; `0` disables). With 8 unrelated 8K requests between turns, `8` kept 99.8% of later-turn prompt tokens reusable after the client dropped earlier reasoning, against 66.5% with `0`, and cut later-turn wall time by 43% (`model/tools/bench_multiturn.py`; 2 runs per setting on the previous pins, 1 run on the current pins). The core's disk cache (`PREFIX_CACHE_DISK_GIB`) replaces it; set `PREFIX_CACHE_GIB=0` with it. |
+| `PREFIX_WORK_PERCENT` | `25` | `0..100` (`scheduler_checkpoint_extra_work_fraction = N / 100` in `server.toml`; `25` snapshots shared system prompts across 4096-token prefill chunks) |
+| `FLARE_SCHEDULER_POLICY` | `balanced` | `balanced`, `interactive`, or `throughput` |
+| `SCHEDULER_COST_CACHE` | `1` | `0` or `1`. Flare saves per-graph timings in `~/.cache/flare/scheduler-costs` and reloads them as scheduler priors on the next start. `0` passes `--no-scheduler-cost-cache`, so a run neither reads nor updates them. It changes serving only and reuses the same core. Without saved timings a `model/tools/bench_openai.py` visit spent 1.7 to 1.9% of its graph execution time on scheduler discovery runs on `gdp-fast`; with them it had at most one discovery run. |
+| `THINKING_BUDGET` | `0` | `0..32768` (`0` disables; `>0` sets `thinking_token_budget` in `server.toml`, e.g. `3584` under `4096` `max_tokens`) |
+| `MTP_OVERLAY` | *(unset)* | Optional absolute path to a validated Mistral 5 LocalSpark `--mtp-overlay` `.safetensors` |
 | `MTP_LOCAL_WINDOW` | `0` | `0` (disabled) or `16..65536` sliding BF16 MTP ring-buffer window (`--mtp-local-window`) |
-| `STEERING_SIDECAR` | *(unset)* | Optional path to a validated Flare Schema-v2 `--steering-sidecar` `.safetensors` (scaled per request via `core_parameters.steering_scale` in `0..1`) |
-| `PREPARE` | `1` | `1` auto-prepares missing core/runtime; `0` requires an existing prepared core |
-| `HF_HUB_OFFLINE` | `0` | `0` or `1`; `1` forbids setup and Hugging Face downloads |
-| `STATE_DIR` | `$XDG_STATE_HOME/nemochonk-nano-hyperflare` or `~/.local/state/nemochonk-nano-hyperflare` | Absolute non-symlink directory owned by current user with mode `0700` (must be dedicated/empty on first run; holds local development signing key, trust store, build cache, and exported cores) |
+| `STEERING_SIDECAR` | *(unset)* | Optional absolute path to a validated Flare Schema-v2 `--steering-sidecar` `.safetensors` (scaled per request via `core_parameters.steering_scale` in `0..1`) |
+| `PREPARE` | `auto` | `auto` prepares a missing core and runtime; `0` requires an existing prepared core |
+| `HF_HUB_OFFLINE` | `0` | `0` or `1`; `1` forbids setup and Hugging Face downloads. Serving always passes `--offline`. |
+| `STATE_DIR` | `$XDG_STATE_HOME/nemochonk-nano-hyperflare` or `~/.local/state/nemochonk-nano-hyperflare` | Absolute directory owned by the current user with mode `0700` (holds the local development signing key, trust store, kernel cache, exported cores and core records) |
+| `HF_CACHE` | `$HF_HOME` or `~/.cache/huggingface` | Absolute Hugging Face cache; the checkpoint lives in `$HF_CACHE/hub` |
 | `CUDA_HOME` | `/usr/local/cuda` | Path to CUDA 13.x toolkit with `bin/nvcc` and CUPTI |
 
 > **Security note:** Keep `STATE_DIR` private (`chmod 0700`) and never commit or share it — it stores your local development signing key (`development-publisher.json`) and `trust.toml`.
 
+### Moving from the earlier launcher
+
+`STATE_DIR` keeps its default (`nemochonk-nano-hyperflare`), so signing keys and the trust store carry over. Cores and builds do not: the exporter and Flare now live under `work/tools`, and every profile exports a new core. Stop a server started by the earlier launcher with its own `./stop.sh` before switching.
+
+| Earlier | Now |
+|---|---|
+| `--profile NAME` | `FLARE_PROFILE=NAME` |
+| `--greedy` | `GREEDY=1` |
+| `--thinking-budget`, `--image-concurrency`, `--autotune-effort`, `--steering-sidecar`, `--mtp-overlay`, `--mtp-local-window` | `THINKING_BUDGET`, `IMAGE_CONCURRENCY`, `AUTOTUNE_EFFORT`, `STEERING_SIDECAR`, `MTP_OVERLAY`, `MTP_LOCAL_WINDOW` |
+| `SCHEDULER_POLICY` | `FLARE_SCHEDULER_POLICY` (same values; the old key is refused with this hint) |
+| `PREPARE=1` | `PREPARE=auto` |
+| `scripts/prepare.sh --plan` | `model/tools/plan_checkpoint.py` with an exporter Python |
+| `scripts/prepare.sh --profile NAME` | `FLARE_PROFILE=NAME scripts/prepare.sh` |
+| weights in `$STATE_DIR/hf/hub` | `HF_CACHE` (default `~/.cache/huggingface`). Set `HF_CACHE` to the literal path of the old `$STATE_DIR/hf` to reuse the downloaded weights. |
+| `$STATE_DIR/config.toml` | export config written per export; serving settings in `$STATE_DIR/server.toml` |
+| `requirements/model.json`, `requirements/sources.json` | `model/checkpoint.json`, `model/stack.json` |
+| `tools/bench.py`, `tools/quality_cases.py` | `model/tools/nemochonk_bench.py`, `model/tools/nemochonk_quality_cases.py` (other NemoChonk tools keep their names under `model/tools/`) |
+| `.work/`, `receipts/` | `work/` (ignored by the core `.gitignore`); move local receipts and evaluation data there |
+| `contrib/nemochonk-hyperflare.service` | generated by `tools/systemd_unit.py` |
+
 ## Benchmarking & Qualification
 
-All evaluation tools target a running loopback Flare server (default `--port 8888`) and write receipts exclusively to new files (`open(..., 'x')`) without storing raw prompt/answer transcripts unless explicitly requested (`--save-answers` in `qualify.py`).
+All evaluation tools target a running loopback Flare server (default `--port 8888`) and write receipts exclusively to new files (`open(..., 'x')`) without storing raw prompt/answer transcripts unless explicitly requested (`--save-answers` in `qualify.py`). Keep receipts under `work/`, which Git ignores.
 
 ### Serial & Concurrent Microbenchmarks
 
 ```bash
 # Serial native chat latency, decode tok/s, and MTP draft acceptance (arithmetic | retrieval | json | code)
-python3 tools/bench.py --case retrieval --label gdp-fast-packed --receipt .work/bench-gdp-fast-packed.json
+python3 model/tools/nemochonk_bench.py --case retrieval --label gdp-fast-packed --receipt work/bench-gdp-fast-packed.json
 
 # Warm prefix-cache benchmark (reuses one cache_salt across warmup + measured runs)
-python3 tools/bench.py --case json --repeat-prefix --warmup 1 --runs 5 --receipt .work/bench-cached.json
+python3 model/tools/nemochonk_bench.py --case json --repeat-prefix --warmup 1 --runs 5 --receipt work/bench-cached.json
 
 # Closed-loop concurrent client load (1, 2, 4, 8 or 16 clients x 4 cases each; rejects prompt cache hits)
-python3 tools/bench_load.py --clients 4 --label gdp-fast-packed --receipt .work/load-c4.json
+python3 model/tools/bench_load.py --clients 4 --label gdp-fast-packed --receipt work/load-c4.json
 
 # Shared-system-prompt prefix checkpointing benchmark (1 cold seed + distinct warm queries at c=1, 2, or 4)
-python3 tools/bench_prefix.py --concurrency 4 --warm-queries 16 --label gdp-fast-packed --receipt .work/prefix-c4.json
+python3 model/tools/bench_prefix.py --concurrency 4 --warm-queries 16 --label gdp-fast-packed --receipt work/prefix-c4.json
 
 # Multi-turn reuse when the client drops earlier reasoning, with 8 unrelated 8K requests between turns
-python3 tools/bench_multiturn.py --conversations 6 --turns 3 --cold 8 --receipt .work/multiturn.json
+python3 model/tools/bench_multiturn.py --conversations 6 --turns 3 --cold 8 --receipt work/multiturn.json
 
 # The bench_load tasks against any OpenAI-compatible server, scored from streaming and usage only
-python3 tools/bench_openai.py --url http://127.0.0.1:8888 --model NemoChonk-Nano-95B-A7B-Heretic \
-	--clients 1 4 16 --round 0 --label gdp-fast-packed --receipt .work/openai-gdp-fast-packed.json
+python3 model/tools/bench_openai.py --url http://127.0.0.1:8888 --model NemoChonk-Nano-95B-A7B-Heretic \
+	--clients 1 4 16 --round 0 --label gdp-fast-packed --receipt work/openai-gdp-fast-packed.json
 ```
+
+The template core also ships general clients and benchmarks under `tools/`; the NemoChonk results below come from the tools above.
 
 ### Comparison with Alzeo on the same weights
 
-[Alzeo v1.70.0](https://github.com/hasso5703/alzeo/releases/tag/v1.70.0) runs Mistral's vLLM fork with closed GB10 kernels and reports 60.7 tok/s on the original Preview weights. We built its pinned package (`nano-gb10@sha256:0dda15b2`) from its Dockerfile, loaded the Heretic checkpoint in it with Alzeo's serving flags, and ran `tools/bench_openai.py` on both engines. Each cell is the median of 5 rotated rounds with the same prompts, seeds and sampling. Total output divides completion tokens by wall time, so it includes the time to first token.
+[Alzeo v1.70.0](https://github.com/hasso5703/alzeo/releases/tag/v1.70.0) runs Mistral's vLLM fork with closed GB10 kernels and reports 60.7 tok/s on the original Preview weights. We built its pinned package (`nano-gb10@sha256:0dda15b2`) from its Dockerfile, loaded the Heretic checkpoint in it with Alzeo's serving flags, and ran `model/tools/bench_openai.py` on both engines. Each cell is the median of 5 rotated rounds with the same prompts, seeds and sampling. Total output divides completion tokens by wall time, so it includes the time to first token.
 
 | Clients | Total tok/s: `gdp-fast` | `draft` | Alzeo | Decode tok/s per request: `gdp-fast` | `draft` | Alzeo |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -173,12 +218,12 @@ On the same engine-neutral text and vision checks with one seed, `gdp-fast` (16 
 
 ### Lossless 12-bit storage (experimental)
 
-The slim12 layout stores each BF16 weight as one byte of sign and mantissa plus a 4-bit exponent offset from a per-matrix base. Weights outside the 16-exponent window are kept exactly in a per-row list, and the original BF16 bits rebuild from the layout (`tests/test_slim_bf16.py`). Both byte planes are stored in 64-row groups, so each 128-column step of the kernel reads one contiguous chunk per plane. Decode graphs of up to 16 rows read 75% of the BF16 bytes through a Triton kernel that accumulates in FP32 and stores in the output's dtype. Larger graphs and prefill keep the BF16 tensor, so a core holds both copies.
+The slim12 layout stores each BF16 weight as one byte of sign and mantissa plus a 4-bit exponent offset from a per-matrix base. Weights outside the 16-exponent window are kept exactly in a per-row list, and the original BF16 bits rebuild from the layout (`model/tests/test_slim_bf16.py`). Both byte planes are stored in 64-row groups, so each 128-column step of the kernel reads one contiguous chunk per plane. Decode graphs of up to 16 rows read 75% of the BF16 bytes through a Triton kernel that accumulates in FP32 and stores in the output's dtype. Larger graphs and prefill keep the BF16 tensor, so a core holds both copies.
 
 - `--gdp-quantization slim12` covers the GDP `wqkv_gate` weights (+2.6 GiB).
 - `--lm-head-quantization slim12` covers the 262,144 × 3,072 LM head (+1.15 GiB). It rebuilds bit-exact with 104,951 outlier weights (0.013%, at most 6 per row). On its own, the kernel computed FP32 logits in 5.27 ms against 6.86 ms for cuBLAS BF16 at 4 rows (23% faster), and 22.5% faster at 16 rows. Its largest difference from an FP64 reference was 2.3e-5, which comes from FP32 accumulation order.
 
-The 64-row grouping replaced a row-major layout. In batch-1 traces it cut the LM head from 5.31 to 5.05 ms per step and the GDP projection from 15.00 to 14.90 ms. Over 3 rounds of `tools/bench_openai.py` at 1 to 16 clients on Hyperflare v0.7.10, both slim profiles cut GPU time per verify round against `draft-fast` in every paired round at 1 and 2 requests.
+The 64-row grouping replaced a row-major layout. In batch-1 traces it cut the LM head from 5.31 to 5.05 ms per step and the GDP projection from 15.00 to 14.90 ms. Over 3 rounds of `model/tools/bench_openai.py` at 1 to 16 clients on Hyperflare v0.7.10, both slim profiles cut GPU time per verify round against `draft-fast` in every paired round at 1 and 2 requests.
 
 | GPU time per verify round, median of 3 rounds (ms) | `draft-fast` | `draft-slim-head` | `draft-slim-all` | Previous row-major layout: head, all |
 |---|---:|---:|---:|---:|
@@ -194,7 +239,7 @@ At 1 client, median per-request decode speed was 49.3 tok/s for `draft-fast`, 50
 
 The 12-bit GDP kernel has no headroom left on GB10. At 4 rows it takes 435 µs per call, which reads the planes at 195 GB/s. A kernel that only reads the same tiled planes and sums them reaches 197 to 199 GB/s, with byte or 32-bit loads and with K split 1 to 8 ways, and the same layout read at BF16 width reaches 207 GB/s. The 230 GB/s device copy rate counts a read and a write, so it is not a reachable target for a read-only GEMV. Replacing the padded 16-row `tl.dot` with per-row multiplies and sums was slower: 615 against 435 µs at 4 rows.
 
-The slim12 patches anchor on exact recipe text, so a recipe pin bump can break them. Only the slim profiles fail, and the export refuses to run rather than build something wrong. On the `pin-bump` branch (recipes `99bb1183`) the GB10 and slim12 GDP patches are re-anchored, and the slim12 LM-head patches are replaced by upstream `bf12`.
+The slim12 patches anchor on exact recipe text, so a recipe pin bump can break them. Only the slim profiles fail, and `scripts/check-patches.py` and `model/scripts/build_recipe_patches.py --check` report it before any export. For recipes `99bb1183` the GB10 and slim12 GDP patches are re-anchored, and the slim12 LM-head patches are replaced by upstream `bf12`.
 
 ### Drift from the original target weights
 
@@ -220,7 +265,7 @@ The cause is in Flare's scheduler. The recipe builds mixed graphs without vision
 
 Packed prefill does not have this defect, because the scheduler admits only text prompts to a packed pass. With 4 image requests at once, `gdp-fast-packed` scored 133 of 144 against 138 of 144 for `gdp-fast` over 9 passes. That gap is within chance (one-sided Fisher exact p = 0.16), and the test would have flagged 15 misses or more against the 6 on `gdp-fast`. Solid-color images, mostly answered "White" or "Black", made up 10 of the 11 misses on `gdp-fast-packed` and 5 of the 6 on `gdp-fast`. Every pass on both cores ran 16 to 18 prefill passes for its 16 image prompts, which fits the text-only rule. With the 35 text checks running alongside, both cores scored 31 of 32 on the images.
 
-For text, we ran 6 rotated rounds of `tools/bench_openai.py` at 1, 4 and 16 clients after one untimed round, with `gdp-fast` served twice in every round. Each cell pairs a core with the mean of the two `gdp-fast` visits in its round and gives the median change and the number of rounds with that sign.
+For text, we ran 6 rotated rounds of `model/tools/bench_openai.py` at 1, 4 and 16 clients after one untimed round, with `gdp-fast` served twice in every round. Each cell pairs a core with the mean of the two `gdp-fast` visits in its round and gives the median change and the number of rounds with that sign.
 
 | | `gdp-fast-packed` | `--mixed-prefill` | Both options |
 |---|---:|---:|---:|
@@ -257,9 +302,9 @@ The timed rounds kept Flare's saved scheduler timings. In two rounds with `SCHED
 Measured on the 48-SM `gdp-fast` core with the same 5-round A/B, prefill, quality and drift runs. Receipts: `receipts/codec-20261224-045555/`.
 
 - **MXFP8 draft head** (`--draft-head-quantization mxfp8`): 2.03 tokens per verify step at 1 client against 2.00 with NVFP4, and total output 10 to 15% lower at 8 and 16 clients. A published +12 to 22% from this switch did not reproduce. Draft heads change proposals only, so outputs are unchanged.
-- **Pin bump** to Hyperflare v0.7.11, recipes `99bb1183` and FlashInfer `a6abb9fe`: prefill was within 0.4 points of the current pins, decode was within noise, and drift was in the same band (mean KL 0.0108 against 0.0112). It also needs a re-anchored recipe patch set. The bump, with that patch set, is on the `pin-bump` branch.
-- **Upstream lossless BF12 LM head** (recipes #552, bumped pins only), in place of MXFP8 on `gdp-fast`: mean KL fell from 0.0108 to 0.0097 against the 0.0073 floor, and top-1 agreement rose from 95.99% to 96.71%. GPU time per verify round rose 6.2% at batch 1 and 2.1% at batch 16 (3 of 3 rounds each). `draft-slim-head` stays the lossless-head option on the current pins.
-- **MTP retraining for Heretic:** `tools/distill_mtp.py probe` measured stock depth-1 MTP agreement with the 40-block target at 75.2% top-1 on Heretic and 75.0% on the Preview base, with the same corpus and code (16 sequences of 160 tokens). The Heretic edits did not decouple the draft head, so there is no Heretic-specific gap to retrain away.
+- **Pin bump** to Hyperflare v0.7.11, recipes `99bb1183` and FlashInfer `a6abb9fe`: prefill was within 0.4 points of the current pins, decode was within noise, and drift was in the same band (mean KL 0.0108 against 0.0112). It also needs a re-anchored recipe patch set. This layout now uses those Hyperflare and recipes pins with the re-anchored patch set, because the template core ships Hyperflare 0.7.11 only.
+- **Upstream lossless BF12 LM head** (recipes #552, bumped pins only), in place of MXFP8 on `gdp-fast`: mean KL fell from 0.0108 to 0.0097 against the 0.0073 floor, and top-1 agreement rose from 95.99% to 96.71%. GPU time per verify round rose 6.2% at batch 1 and 2.1% at batch 16 (3 of 3 rounds each). `draft-slim-head` stays the lossless-head option.
+- **MTP retraining for Heretic:** `model/tools/distill_mtp.py probe` measured stock depth-1 MTP agreement with the 40-block target at 75.2% top-1 on Heretic and 75.0% on the Preview base, with the same corpus and code (16 sequences of 160 tokens). The Heretic edits did not decouple the draft head, so there is no Heretic-specific gap to retrain away.
 - **Mixed prefill** (`--mixed-prefill`): both cores exported with it answered image prompts wrongly, because Flare v0.7.11 can prefill an image prompt in a mixed graph that has no vision inputs ([hyperflare-inference #1407](https://github.com/NVIDIA/hyperflare-inference/pull/1407), open). Total output at 4 clients was also 4% lower in all 6 rounds. Measure it again once a pinned release has the fix ([results](#packed-and-mixed-prefill)).
 
 ### Quality, Vision, MMLU-Pro, and Long-Context Qualification
@@ -267,97 +312,104 @@ Measured on the 48-SM `gdp-fast` core with the same 5-round A/B, prefill, qualit
 Prepare evaluation dependencies and datasets outside the serving environment once:
 
 ```bash
-python3 -m pip install -r requirements/eval.txt
+python3 -m pip install -r model/requirements/eval.txt
 hf download TIGER-Lab/MMLU-Pro data/test-00000-of-00001.parquet \
   --repo-type dataset \
   --revision b189ec765aa7ed75c8acfea42df31fdae71f97be \
-  --local-dir .work/eval-data/mmlu
-python3 tools/qualify.py photos
+  --local-dir work/eval-data/mmlu
+python3 model/tools/qualify.py photos
 ```
 
 With `./start.sh` running, score individual or combined suites:
 
 ```bash
 # Combined quality suite: 168 MMLU-Pro items + 35 deterministic text checks + 16 vision probes
-python3 tools/qualify.py quality --label gdp-fast-packed --receipt .work/quality.jsonl
+python3 model/tools/qualify.py quality --label gdp-fast-packed --receipt work/quality.jsonl
 
 # Individual suites: text | vision | mmlu
-python3 tools/qualify.py text --label gdp-fast-packed --receipt .work/text.jsonl
-python3 tools/qualify.py vision --label gdp-fast-packed --receipt .work/vision.jsonl
-python3 tools/qualify.py mmlu --label gdp-fast-packed --holdout --max-tokens 16384 --receipt .work/mmlu-holdout.jsonl
+python3 model/tools/qualify.py text --label gdp-fast-packed --receipt work/text.jsonl
+python3 model/tools/qualify.py vision --label gdp-fast-packed --receipt work/vision.jsonl
+python3 model/tools/qualify.py mmlu --label gdp-fast-packed --holdout --max-tokens 16384 --receipt work/mmlu-holdout.jsonl
 
 # Retry only length-truncated rows from a 4096-token MMLU baseline with matching label, workers, and seed
-python3 tools/qualify.py mmlu --label gdp-fast-packed --retry-capped .work/quality.jsonl --max-tokens 8192 --receipt .work/mmlu-retry.jsonl
+python3 model/tools/qualify.py mmlu --label gdp-fast-packed --retry-capped work/quality.jsonl --max-tokens 8192 --receipt work/mmlu-retry.jsonl
 
 # Proportional per-request thinking budget (87.5% of max_tokens) + automatic 16K retry on finish_reason=length
-python3 tools/qualify.py mmlu --label gdp-fast-packed --holdout --auto-thinking-budget --auto-retry-max-tokens 16384 --receipt .work/mmlu-policy.jsonl
+python3 model/tools/qualify.py mmlu --label gdp-fast-packed --holdout --auto-thinking-budget --auto-retry-max-tokens 16384 --receipt work/mmlu-policy.jsonl
 
 # Loopback HTTP gateway: retries non-streaming length truncations once at 16384 tokens (add --auto-budget for a proportional thinking budget)
-python3 tools/reasoning_policy.py --upstream-port 8888 --port 8889
+python3 model/tools/reasoning_policy.py --upstream-port 8888 --port 8889
 
 # Long-context needle retrieval up to ~1.04M tokens (--retrieve lexical or --retrieve-hybrid 50%-overlap BM25 + 3-gram)
-python3 tools/qualify.py context --sizes 524288 --positions 50 --retrieve-hybrid --receipt .work/context-512k.jsonl
+python3 model/tools/qualify.py context --sizes 524288 --positions 50 --retrieve-hybrid --receipt work/context-512k.jsonl
 ```
 
-## Systemd User Service (`contrib/`)
+## Systemd User Services
 
-After preparing a core and completing one interactive `./start.sh` launch so `$STATE_DIR/trust.toml` records your local publisher key, you can run the loopback server under `systemd --user` via [`contrib/nemochonk-hyperflare.service`](contrib/nemochonk-hyperflare.service) (`PREPARE=0`, `HF_HUB_OFFLINE=1`, `UMask=0077`, `NoNewPrivileges=yes`).
+After preparing a core and completing one interactive `./start.sh` launch so the trust store records your local publisher key, you can run the loopback server under `systemd --user`. `tools/systemd_unit.py` prints a hardened unit for this checkout (`PREPARE=0`, `HF_HUB_OFFLINE=1`, `UMask=0077`, `NoNewPrivileges=yes`):
 
-Install [`contrib/nemochonk-policy.service`](contrib/nemochonk-policy.service) beside it to run `tools/reasoning_policy.py` on `127.0.0.1:8889`. Point non-streaming clients at port 8889: a chat completion that stops with `finish_reason=length` is sent once more with `max_tokens=16384`. Streaming requests pass through unchanged, because the gateway cannot take back tokens it already sent.
+```bash
+python3 tools/systemd_unit.py > ~/.config/systemd/user/nemochonk-hyperflare.service
+cp model/contrib/nemochonk-policy.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now nemochonk-hyperflare.service nemochonk-policy.service
+```
+
+[`model/contrib/nemochonk-policy.service`](model/contrib/nemochonk-policy.service) runs `model/tools/reasoning_policy.py` on `127.0.0.1:8889` and expects this checkout at `~/nemochonk_nano-hyperflare`; edit its `WorkingDirectory` and `ExecStart` for another location. Point non-streaming clients at port 8889: a chat completion that stops with `finish_reason=length` is sent once more with `max_tokens=16384`. Streaming requests pass through unchanged, because the gateway cannot take back tokens it already sent.
 
 On the 196 held-out MMLU-Pro questions with `gdp-fast`, the retry raised correct answers from 160 to 163 with seed 42 and from 158 to 160 with seed 73. Each comparison is paired inside one run, because a capped first attempt scores zero at 4,096 tokens. Across both seeds, 11 of 392 answers hit the cap, the retry rescued 5, one still hit 16,384, and retries added 22 to 25% to the total request time. A proportional thinking budget with the same retry scored 160 with seed 42 and never reached the cap, so the gateway injects one only with `--auto-budget`.
 
-After you pull a change to `requirements/`, run `./scripts/prepare.sh` once before you restart the service. New pins build a new exporter and core, and `PREPARE=0` refuses to start without them.
+After you pull a change to `model/stack.json`, `model/patches/` or the core, run `scripts/prepare.sh` once before you restart the service. Changed pins or patches select a new core record, and `PREPARE=0` refuses to start without it.
 
-The exporter does not depend on the system Python. If an OS upgrade removes the interpreter that an older exporter environment was built on, signed cores keep serving, and the next export with `HF_HUB_OFFLINE=0` rebuilds the environment.
+An installed exporter is reused by name: `work/tools/exporter-<release>-<variant>` is rebuilt only when its dependency lock changes. When you change a variant's patches or the release's commit pins, give the variant a new name in `model/stack.json` (and `model/launch.py`), or move the matching `work/tools/exporter-…` link aside before `scripts/prepare.sh`. Otherwise the new core is exported by the old recipe code.
+
+The exporter does not depend on the system Python. If an OS upgrade removes the system interpreter, signed cores keep serving, and the exporter keeps its own pinned CPython under `work/tools`.
 
 `FUSED_FP8_PREFILL` is gone: on FlashInfer `040a51d9`, export autotuning selects the fused FP8 prefill indexer by itself. Delete that line from an older `.env`, because the parser rejects unknown keys.
 
-## Running Unit Tests
-
-CPU-only unit tests cover launcher dry-run behavior, profile/core markers, state-directory safety, recipe overlays, MMLU-Pro splits, quality/vision/retrieval cases, and benchmark accounting:
+## Updating the core
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 tools/template_sync.py verify                        # every core file matches template.lock
+python3 tools/template_sync.py update --from <template path or Git URL> [--ref main]
+git diff                                                     # review, then commit
+```
+
+`update` refuses to run over local core edits; make a core change in the template first. It never touches `model/` or the root documents.
+
+## Running Unit Tests
+
+CPU-only tests cover the core launcher, the NemoChonk profiles, export plans, core records and serving flags (`model/tests/test_profiles.py`, through `./start.sh --dry-run` and `DRY_RUN=1 scripts/prepare.sh`), recipe patches, MMLU-Pro splits, quality/vision/retrieval cases, and benchmark accounting:
+
+```bash
+scripts/check-offline.sh          # core tests, model tests, manifest digests, template.lock
+bash model/ci.sh                  # needs network: eval.txt tests and recipe patches vs the pinned recipes
+python3 scripts/check-patches.py  # needs network unless --hyperflare DIR --recipes DIR name local clones
 ```
 
 ## Project Structure
 
 ```text
 .
-├── .env.example                 # Literal KEY=value configuration template
-├── .github/workflows/ci.yml     # Ubuntu Python 3.12 and 3.14 CPU unit tests & dry-run launch checks
-├── contrib/                     # Hardened systemd --user loopback service unit template
-├── patches/
-│   └── ignition-no-gpu-kv-codec.diff  # hyperflare-inference #1302, applied to a temp copy of Ignition per export
-├── start.sh                     # Wrapper: python3 -EBs tools/launch.py start "$@"
-├── stop.sh                      # Wrapper: python3 -EBs tools/launch.py stop "$@"
-├── scripts/
-│   └── prepare.sh               # Wrapper: python3 -EBs tools/launch.py prepare "$@"
-├── requirements/
-│   ├── model.json               # Pinned HF repository, revision, file sizes, and SHA-256 digests
-│   ├── sources.json             # Pinned hyperflare-inference, hyperflare-recipes, and uv digests
-│   ├── pyproject.toml           # Python 3.12 / Linux aarch64 exporter & planner dependencies
-│   ├── uv.lock                  # Frozen lockfile for isolated uv environments
-│   └── eval.txt                 # Optional offline evaluation dependencies (duckdb, pillow)
-├── tools/
-│   ├── launch.py                # Profile registry, .env parser, locking, core preparation, and flare exec
-│   ├── stack.py                 # Host/GB10/CUDA 13+CUPTI checks, source fetching, uv & cargo builds
-│   ├── export.py                # Checkpoint SHA-256 & tensor-index verification + Ignition export/plan
-│   ├── recipe_patches.py        # Immutable temp-dir overlays for --greedy, GB10 SM121 and slim12 profiles
-│   ├── recipe_overlay/          # Recipe component files copied by overlays (slim_bf16.py)
-│   ├── bench.py                 # Serial chat benchmark and native timing/usage/draft validation
-│   ├── bench_load.py            # 1/2/4/8/16-client closed-loop throughput benchmark
-│   ├── bench_openai.py          # The same load against any OpenAI-compatible server (streaming + usage)
-│   ├── bench_prefix.py          # Serial and concurrent shared-system-prompt prefix reuse benchmark
-│   ├── reasoning_policy.py      # Proportional thinking_token_budget + length-retry helper & 127.0.0.1 proxy
-│   ├── steering.py              # Flare Schema-v2 steering sidecar builder, validator, and GPU extractor
-│   ├── distill_mtp.py           # Heretic LocalSpark --mtp-overlay (+ GlobalKVTap) validator and GPU distiller
-│   ├── qualify.py               # Scoring harness for quality, mmlu, text, vision, and context suites
-│   ├── mmlu_cases.py            # Category-balanced MMLU-Pro loader, SHA-256 check, and capped-retry filter
-│   ├── quality_cases.py         # 35 deterministic text reasoning/code/instruction checks
-│   ├── vision_cases.py          # Synthetic PNG probes (OCR, charts, shapes) + verified CC0/public photos
-│   ├── retrieval.py             # Lexical, 50%-overlap BM25 + 3-gram hybrid, and shared-prefix staging selector
-│   └── workloads.py             # Shared Case dataclass
-└── tests/                       # CPU-only unittest suite (test_*.py)
+├── .env.example                 # Literal KEY=value configuration template (instance-owned)
+├── template.json, template.lock # Core file list and the pinned core hashes
+├── start.sh, stop.sh, scripts/  # Core launcher: config.sh, prepare.sh, check-offline.sh, check-patches.py
+├── tools/                       # Core service manager, toolchain, checkpoint verifier, clients, benchmarks
+├── patches/                     # Core engine and runtime patches
+├── requirements/                # Core exporter lock
+└── model/
+    ├── stack.json               # Pins, exporter variants, runtime and lab patch stacks, input digests
+    ├── checkpoint.json          # Pinned HF repository, revision, file sizes, and SHA-256 digests
+    ├── env-keys.txt             # NemoChonk .env keys
+    ├── config.sh                # Profile, PARALLEL, export plan and core record (sourced by scripts/config.sh)
+    ├── prepare.sh               # Recipe alias, checkpoint verification, export config (sourced by scripts/prepare.sh)
+    ├── launch.py                # Profile table, export plan, and the tools/service.py hooks
+    ├── ci.sh                    # CI: eval.txt tests and recipe patch regeneration check
+    ├── patches/                 # nemochonk-recipes-{heretic,gb10,slim,greedy}.patch, nemochonk-flare-aware.patch
+    ├── scripts/                 # build_recipe_patches.py
+    ├── recipe_overlay/          # slim_bf16.py, added to the recipes by the slim patch
+    ├── requirements/eval.txt    # Optional offline evaluation dependencies (duckdb, pillow)
+    ├── contrib/                 # nemochonk-policy.service
+    ├── tools/                   # Benchmarks, qualification, reasoning policy, steering, MTP overlays, plan check
+    └── tests/                   # CPU-only unittest suite (test_*.py)
 ```

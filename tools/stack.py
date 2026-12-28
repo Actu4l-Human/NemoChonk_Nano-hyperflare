@@ -1,109 +1,162 @@
+"""Read the model's pinned Hyperflare stack and derive installation names."""
+
+import argparse
+from functools import cache
 import hashlib
+import importlib.util
 import json
-import os
 from pathlib import Path
-import platform
-import shutil
-import subprocess
+import re
 import sys
-import tarfile
-import tempfile
-from urllib.request import urlopen
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
-REQ = ROOT / 'requirements'
-SOURCES = json.loads((REQ / 'sources.json').read_text())
-MODEL = json.loads((REQ / 'model.json').read_text())
-NAME = MODEL['repository'].split('/')[1]
-BUILD_ID = hashlib.sha256(b''.join((REQ / f).read_bytes() for f in
-                                  ('sources.json', 'pyproject.toml', 'uv.lock'))).hexdigest()[:16]
+REQUIRED = set('schema name title latest releases sources exporter_python tools_dir max_parallel '
+               'default_context runtime exporter inputs'.split())
+OPTIONAL = {'lab', 'deferred_inputs', 'tensorfold_control', 'bench', 'recipe_family'}
+MAX_PARALLEL = 16
 
 
-def check_host(plan):
-    if (sys.platform, platform.machine()) != ('linux', 'aarch64') or sys.version_info < (3, 12):
-        raise RuntimeError('Use Linux arm64 with Python 3.12 or newer on a DGX Spark')
-    needed = ['git', 'nvidia-smi']
-    if not plan:
-        needed += ['cargo', 'rustc', 'protoc', 'pkg-config', 'cmake', 'ninja', 'c++', 'make']
-    missing = [name for name in needed if not shutil.which(name)]
-    if missing:
-        raise RuntimeError('Install missing build tools: ' + ', '.join(missing))
-    gpu = subprocess.check_output(['nvidia-smi', '-i', '0', '--query-gpu=name,compute_cap',
-                                   '--format=csv,noheader'], text=True).strip()
-    if 'GB10' not in gpu or not gpu.endswith('12.1'):
-        raise RuntimeError(f'Expected a GB10 (SM121) on GPU 0, found {gpu}')
-    if plan:
-        return
-    cuda = Path(os.environ.get('CUDA_HOME', '/usr/local/cuda'))
-    version = subprocess.check_output([cuda / 'bin/nvcc', '--version'], text=True)
-    layouts = (cuda, cuda / 'targets/sbsa-linux', cuda / 'targets/aarch64-linux', cuda / 'extras/CUPTI')
-    if ('release 13.' not in version or not any((p / 'include/cupti.h').is_file() for p in layouts)
-            or not any((p / lib / 'libcupti.so').is_file() for p in layouts for lib in ('lib', 'lib64'))):
-        raise RuntimeError('Set CUDA_HOME to a CUDA 13.x toolkit with CUPTI headers and libraries')
+class LaunchError(Exception):
+    pass
 
 
-def environment(state):
-    env = {key: os.environ[key] for key in ('HOME', 'PATH', 'TERM', 'LANG', 'RUSTUP_HOME') if key in os.environ}
-    cuda = os.environ.get('CUDA_HOME', '/usr/local/cuda')
-    env.update(PATH=f"{cuda}/bin:{env['PATH']}", CUDA_HOME=cuda, CUDA_VISIBLE_DEVICES='0',
-               XDG_CACHE_HOME=str(state / 'cache'), TRITON_CACHE_DIR=str(state / 'triton' / BUILD_ID),
-               GIT_TERMINAL_PROMPT='0', GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL='https:file',
-               UV_CACHE_DIR=str(state / 'uv-cache'), CARGO_HOME=str(state / 'cargo'),
-               HF_HOME=str(state / 'hf'), HF_HUB_DISABLE_IMPLICIT_TOKEN='1', HF_HUB_DISABLE_TELEMETRY='1',
-               HF_HUB_OFFLINE=os.environ.get('HF_HUB_OFFLINE', '0'),
-               BUILD_NVEP='0', FLASHINFER_BUILD_NO_PIP='1', PYTHONNOUSERSITE='1', LC_ALL='C.UTF-8')
-    return env
+def require(condition, field):
+    if not condition:
+        raise ValueError(f'invalid model/stack.json field: {field}')
 
 
-def install_uv(build):
-    url, digest = SOURCES['uv']
-    with tempfile.TemporaryDirectory(dir=build) as temp:
-        archive = Path(temp) / 'uv.tgz'
-        with urlopen(url, timeout=60) as response, archive.open('wb') as output:
-            shutil.copyfileobj(response, output)
-        with archive.open('rb') as src:
-            if hashlib.file_digest(src, 'sha256').hexdigest() != digest:
-                raise RuntimeError('uv archive SHA256 mismatch')
-        binary = Path(temp) / 'uv'
-        with tarfile.open(archive) as tar, binary.open('wb') as output:
-            with tar.extractfile('uv-aarch64-unknown-linux-gnu/uv') as src:
-                shutil.copyfileobj(src, output)
-        binary.chmod(0o700)
-        binary.replace(build / 'uv')
+def matches(value, pattern):
+    return isinstance(value, str) and re.fullmatch(pattern, value)
 
 
-def install(state, build, plan, lock):
-    check_host(plan)
-    build.mkdir(parents=True, exist_ok=True)
-    env = environment(state)
-    venv = build / ('planner' if plan else 'exporter')
-    env.update(UV_PROJECT_ENVIRONMENT=str(venv), UV_PYTHON_INSTALL_DIR=str(build / 'python'), UV_NO_CONFIG='1')
-    offline = env['HF_HUB_OFFLINE'] == '1'
+def relative(path):
+    return (matches(path, r'[^\x00-\x1f\\]+') and not path.startswith('/')
+            and not {'', '..', '.'}.intersection(path.split('/')))
 
-    def run(*args):
-        subprocess.run(args, env=env, cwd=build, check=True, stdin=subprocess.DEVNULL, pass_fds=(lock,))
 
-    if offline:
-        if not (venv / 'bin/python').is_file() or not (build / (venv.name + '.ready')).exists():
-            raise RuntimeError(f'Offline mode requires a prepared {venv.name} environment')
-        return venv / 'bin/python'
-    for name in ('engine', 'recipes'):
-        if not (build / name).exists():
-            repo, pin = SOURCES[name]
-            with tempfile.TemporaryDirectory(dir=build) as temp:
-                src = Path(temp) / name
-                run('git', 'init', '-q', src)
-                run('git', '-C', src, 'fetch', '--no-tags', '--depth=1', f'https://github.com/{repo}.git', pin)
-                run('git', '-C', src, 'checkout', '-q', '--detach', pin)
-                src.rename(build / name)
-    if not (build / 'uv').is_file():
-        install_uv(build)
-    for name in ('pyproject.toml', 'uv.lock'):
-        shutil.copyfile(REQ / name, build / name)
-    print(f'Preparing the locked {venv.name} environment...', flush=True)
-    run(build / 'uv', 'sync', '--frozen', '--managed-python', *(['--only-group', 'plan'] if plan else []))
-    if not plan and not (build / 'flare').exists():
-        run('cargo', 'build', '--release', '--locked', '--manifest-path', 'engine/flare-cli/Cargo.toml')
-        (build / 'engine/flare-cli/target/release/flare').replace(build / 'flare')
-    (build / (venv.name + '.ready')).touch()
-    return venv / 'bin/python'
+def load(path=ROOT / 'model/stack.json') -> dict:
+    data = json.loads(Path(path).read_text())
+    require(isinstance(data, dict), 'root')
+    invalid = (REQUIRED - data.keys()) | (data.keys() - REQUIRED - OPTIONAL)
+    require(not invalid, ', '.join(sorted(invalid)))
+    require(type(data['schema']) is int and data['schema'] == 1, 'schema')
+    require(matches(data['name'], r'[a-z0-9][a-z0-9.-]{0,39}'), 'name')
+    require(matches(data['title'], r'[^\x00-\x1f]+') and data['title'].isprintable(), 'title')
+    require(matches(data['exporter_python'], r'[\w.-]+'), 'exporter_python')
+    require(relative(data['tools_dir']) and data['tools_dir'].startswith('work/'), 'tools_dir')
+    for field, limit in [('max_parallel', MAX_PARALLEL), ('default_context', 1048576)]:
+        require(type(data[field]) is int and 1 <= data[field] <= limit, field)
+    for key in ('releases', 'sources', 'inputs', 'runtime', 'exporter'):
+        require(isinstance(data[key], dict), key)
+    for name, pins in data['releases'].items():
+        require(matches(name, r'\d+\.\d+\.\d+') and isinstance(pins, dict), f'releases.{name}')
+        for key in ('engine', 'recipes'):
+            require(matches(pins.get(key), r'[a-f0-9]{40}'), f'releases.{name}.{key}')
+    require(isinstance(data['latest'], str) and data['latest'] in data['releases'], 'latest')
+    for key in ('engine', 'recipes'):
+        require(matches(data['sources'].get(key), r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+'), f'sources.{key}')
+    for name, digest in data['inputs'].items():
+        require(relative(name) and matches(digest, r'[a-f0-9]{64}'), f'inputs.{name}')
+
+    def patches(paths, field):
+        require(isinstance(paths, list), field)
+        for p in paths:
+            require(relative(p) and p.startswith(('patches/', 'model/patches/')) and p in data['inputs'],
+                    f'{field}: {p}')
+
+    runtime = data['runtime']
+    require(matches(runtime.get('label'), r'[\w.-]+'), 'runtime.label')
+    require(isinstance(runtime.get('build_note'), str), 'runtime.build_note')
+    flags = runtime.get('required_flags')
+    require(isinstance(flags, list) and all(matches(f, r'--[\w-]+') for f in flags), 'runtime.required_flags')
+    patches(runtime.get('patches'), 'runtime.patches')
+    exporter = data['exporter']
+    require(relative(exporter.get('lock')) and exporter['lock'] in data['inputs'], 'exporter.lock')
+    imports = exporter.get('import_check')
+    require(isinstance(imports, list) and imports and all(matches(i, r'[a-zA-Z_]\w*(?:\.\w+)*') for i in imports),
+            'exporter.import_check')
+    patches(exporter.get('engine_patches'), 'exporter.engine_patches')
+    lab = data.get('lab', {})
+    require(isinstance(lab, dict), 'lab')
+    for field, group in [('exporter.variants', exporter.get('variants')), ('lab.runtime', lab.get('runtime', {})),
+                         ('lab.recipes', lab.get('recipes', {}))]:
+        require(isinstance(group, dict), field)
+        for name, paths in group.items():
+            require(matches(name, r'[\w.-]+'), field)
+            patches(paths, f'{field}.{name}')
+    patches(data.get('deferred_inputs', []), 'deferred_inputs')
+    return data
+
+
+@cache
+def get():
+    return load()
+
+
+def releases():
+    return {name: (pins['engine'], pins['recipes']) for name, pins in get()['releases'].items()}
+
+
+def inputs():
+    return get()['inputs']
+
+
+def runtime_patches() -> list[tuple[str, str]]:
+    return [(path, inputs()[path]) for path in get()['runtime']['patches']]
+
+
+def patch_set():
+    rows = ''.join(f'{Path(p).name} {digest}\n' for p, digest in runtime_patches())
+    return hashlib.sha256(rows.encode()).hexdigest()[:12]
+
+
+def runtime_dir(release):
+    return f"flare-{release}-{get()['runtime']['label']}-{patch_set()}"
+
+
+def runtime_component(release):
+    return f"runtime-{release}-{get()['runtime']['label']}"
+
+
+def exporters() -> dict[str, tuple[str, tuple[str, ...]]]:
+    return {f'exporter-{release}-{variant}': (release, tuple(paths)) for release in releases()
+            for variant, paths in get()['exporter']['variants'].items()}
+
+
+@cache
+def hooks():
+    path = ROOT / 'model/launch.py'
+    if not path.exists():
+        return SimpleNamespace()
+    spec = importlib.util.spec_from_file_location('model_launch', path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('config')
+    commands.add_parser('validate').add_argument('--digests', action='store_true')
+    args = parser.parse_args()
+    try:
+        data = get()
+        if args.command == 'config':
+            print(data['name'], data['title'], data['latest'], ' '.join(releases()), data['tools_dir'],
+                  data['max_parallel'], data['default_context'], sep='\n')
+        elif args.digests:
+            for path, digest in inputs().items():
+                with (ROOT / path).open('rb') as file:
+                    if hashlib.file_digest(file, 'sha256').hexdigest() != digest:
+                        raise ValueError(f'inputs.{path}: SHA-256 mismatch')
+    except (OSError, ValueError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
