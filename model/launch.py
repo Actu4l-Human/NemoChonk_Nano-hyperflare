@@ -82,6 +82,7 @@ MIN_EXPORT_SLOTS = 4
 DEFAULT_IMAGE_CONCURRENCY = 2
 # Host spillover keeps conversation checkpoints that cold traffic evicts from GPU continuation slots.
 DEFAULT_PREFIX_CACHE_GIB = 8
+MIN_CONTEXT = 4096
 DEFAULT_PREFIX_WORK_PERCENT = 25
 # Helios scores prefix survival as p**alpha. gdp-aware keeps the ordinary forecast for batches 1 and 2;
 # model/patches/nemochonk-flare-aware.patch fixes this value in its lab Flare build.
@@ -201,6 +202,10 @@ def configure(args, env):
     if args.verification == 'aware' and args.managed:
         raise LaunchError('FLARE_PROFILE=gdp-aware needs FLARE_BIN: a Flare build of this release with '
                           'model/patches/nemochonk-flare-aware.patch (see README.md); the launcher does not build it')
+    # The core caps CONTEXT at 1,048,576 tokens; keep the earlier launcher's 4,096-token floor.
+    context = str(args.context)
+    if context.isascii() and context.isdecimal() and int(context) < MIN_CONTEXT:
+        raise LaunchError(f'CONTEXT must be at least {MIN_CONTEXT:,} tokens')
     # NemoChonk keeps Flare's saved graph timings unless a benchmark sets SCHEDULER_COST_CACHE=0.
     env.setdefault('SCHEDULER_COST_CACHE', '1')
     if str(args.parallel) != env['PARALLEL']:

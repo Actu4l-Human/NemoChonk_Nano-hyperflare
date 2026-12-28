@@ -178,6 +178,7 @@ class ProfileTests(unittest.TestCase):
         for parallel in ('0', '17', '1a', ''):
             with self.subTest(parallel=parallel):
                 self.refused('PARALLEL must be 1–16', PARALLEL=parallel)
+        self.refused('CONTEXT must be at least 4,096 tokens', CONTEXT='4095')
 
     def test_greedy_export_never_reuses_a_sampled_core(self):
         greedy = self.preview(FLARE_PROFILE='control', GREEDY='1')
