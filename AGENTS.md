@@ -4,77 +4,72 @@
 
 `NemoChonk_Nano-hyperflare` prepares, locally signs, serves, and evaluates `synthetic0x/NemoChonk-Nano-95B-A7B-Heretic` (pinned revision `10de1c683c072e9aa50965cd629faad8e1e76a1c`) on a single **NVIDIA DGX Spark (GB10 / SM121, GPU 0)** using pinned **NVIDIA Hyperflare** (`NVIDIA/hyperflare-inference` + `local-inference-lab/hyperflare-recipes` Mistral 5 recipe).
 
-The repository contains zero third-party runtime dependencies for its launcher and microbenchmarks (pure standard library on the system `python3`, 3.12 or newer). Heavy build/export dependencies (`ignition[prepare]`, `torch` cu132, `flare` Rust CLI, and the uv-managed CPython 3.12 that runs the exporter) are installed into isolated subdirectories under `$STATE_DIR/build/<BUILD_ID>`.
+It is an instance of the private template `Actu4l-Human/hyperflare-template`. The template's **core** (everything outside `model/` and the root `README.md`, `AGENTS.md`, `.env.example`, `BENCHMARKS.md`) is copied byte for byte and pinned in `template.lock`. **Never edit a core file here**: `python3 -B tools/template_sync.py verify` fails, and `scripts/check-offline.sh` runs it. Make core changes in the template and pull them with `tools/template_sync.py update --from <template> [--ref REF]`. `CLAUDE.md` is core and describes the core rules.
+
+The launcher, benchmarks and CPU tests use only the standard library of the system `python3` (3.12 or newer). The exporter (Ignition with its pinned CPython 3.12, `torch`, recipes) and Flare are installed by the core toolchain under `work/tools/`.
 
 ## Directory & File Map
 
-- `start.sh`, `stop.sh`, `scripts/prepare.sh` — thin Bash entrypoints invoking `python3 -EBs tools/launch.py <start|stop|prepare> "$@"`.
-- `.env.example` — template for literal `KEY=value` overrides (`.env` is gitignored).
-- `requirements/`
-  - `model.json` — pinned Hugging Face repository, revision, exact byte sizes, and SHA-256 digests for all 9 checkpoint files (~63.3 GB).
-  - `sources.json` — pinned Git commits for `engine` (`NVIDIA/hyperflare-inference`), `recipes` (`local-inference-lab/hyperflare-recipes`), and `uv` ARM64 tarball URL + SHA-256.
-  - `pyproject.toml`, `uv.lock` — locked Python 3.12 `linux`/`aarch64` environment definitions (`exporter` full sync vs `planner` `--only-group plan`).
-  - `eval.txt` — external evaluation dependencies (`duckdb==1.4.3`, `pillow==13.0.0`) used only by `tools/qualify.py` MMLU/vision suites.
-- `.github/workflows/ci.yml` — Ubuntu Python 3.12 and 3.14 CPU CI (`py_compile`, `unittest`, and all normal/greedy `--dry-run` previews).
-- `contrib/nemochonk-hyperflare.service` — hardened `systemd --user` loopback service unit (`PREPARE=0`, `HF_HUB_OFFLINE=1`).
-- `patches/ignition-no-gpu-kv-codec.diff` — code hunks of hyperflare-inference #1302; `tools/launch.py:ignition_root()` applies it with `patch --fuzz=0` to a temporary Ignition copy for every export, which passes `--no-gpu-kv-codec`. Its bytes are part of every core digest.
-- `tools/`
-  - `launch.py` — `.env` parser, `STATE_DIR` ownership/mode (`0700`) and `flock` enforcement, `PROFILES` registry (`control`, `native`, `short`, `draft`, `deep`, `draft-fixed`, `gdp`, `gdp-deep`, `gdp-fixed`, `gdp-aware`, `gdp-sm121`, `gdp-fast`, `gdp-fast-packed`), core digest calculation, `aware` Rust binary patching, `os.execve` server handoff, and `pidfd`-verified `stop`.
-  - `stack.py` — `BUILD_ID` hash, Linux `aarch64` + Python 3.12 or newer + GB10 (`12.1`) + CUDA 13.x/CUPTI validation, pinned git fetches, `uv` verification, `uv sync --frozen --managed-python` (CPython 3.12 in `<build>/python`), and `cargo build --release --locked`.
-  - `export.py` — Hugging Face snapshot verification (file size, SHA-256, `Mistral5Config` tensor index/header checks, GB10 unified-memory `Host.discover()` free-DRAM adjustment) and Ignition `plan`/`export`.
-  - `recipe_patches.py` — exact single-match string transforms applied only in temporary copies of `hyperflare_recipes` for `--greedy` (`top_k=1`) and GB10 SM121 (`gb10=True`) profiles.
-  - `bench.py`, `bench_load.py`, `bench_prefix.py` — serial, 1/2/4-client closed-loop, and shared-system-prompt prefix reuse benchmarks against `127.0.0.1:<PORT>` with strict timing, usage, cache-counter, and draft-acceptance checks.
-  - `reasoning_policy.py` — proportional per-request `thinking_token_budget` helper, `finish_reason="length"` retry policy, and `127.0.0.1` HTTP gateway.
-  - `steering.py`, `distill_mtp.py` — Flare Schema-v2 `--steering-sidecar` builder/validator/extractor and Heretic `LocalSpark` `--mtp-overlay` (`+ GlobalKVTap`) validator/distiller.
-  - `qualify.py`, `mmlu_cases.py`, `quality_cases.py`, `vision_cases.py`, `retrieval.py`, `workloads.py` — offline-data preparation (`photos`), hybrid/staged-prefix retrieval, and scoring suites (`quality`, `mmlu`, `text`, `vision`, `context`).
-- `tests/` — CPU-only `unittest` modules (`test_workflow.py`, `test_recipe_patches.py`, `test_bench_prefix.py`, `test_mmlu_splits.py`, `test_quality_cases.py`, `test_vision_cases.py`, `test_retrieval.py`, `test_reasoning_policy.py`, `test_steering.py`, `test_distill_mtp.py`).
+- Core: `start.sh`, `stop.sh`, `scripts/config.sh` (`.env` parser, release resolver; sources `model/config.sh`), `scripts/prepare.sh` (export; sources `model/prepare.sh`), `scripts/check-offline.sh`, `scripts/check-patches.py`, `tools/service.py` (service manager; calls the hooks in `model/launch.py`), `tools/stack.py` (reads `model/stack.json`), `tools/toolchain.py`, `tools/checkpoint.py`, `tools/systemd_unit.py`, `tools/template_sync.py`, `patches/`, `requirements/uv.lock`, `.github/`.
+- `model/stack.json` — engine `bf94837e` (0.7.11) and recipes `99bb1183` pins, runtime patch stack (template shared patches), exporter engine patches and lock, exporter variants (recipe patch stacks), lab stacks, and the SHA-256 of every listed input.
+- `model/checkpoint.json` — pinned Hugging Face repository, revision, exact byte sizes, and SHA-256 digests for all 9 checkpoint files (~63.3 GB).
+- `model/env-keys.txt` — the NemoChonk `.env` keys beyond the core allowlist.
+- `model/config.sh` — `FLARE_PROFILE` and `PARALLEL` defaults; runs `model/launch.py shell` and sets `CORE_MARKER` and `exporter_component`. No side effects.
+- `model/prepare.sh` — export plan (`ignition export nemochonk-heretic` + the planned arguments), checkpoint verification with `tools/checkpoint.py`, `[memory] reserve = "8G"`, kernel cache name.
+- `model/launch.py` — the `PROFILES` registry, the export plan and core record digest, and the service hooks: profile drafts and verification, `--memory-limit 100G --kv-cache-extend off --prefix-cache-memory --mtp-draft-tokens`, `server.toml` (`scheduler_checkpoint_extra_work_fraction`, `thinking_token_budget`), and the inspected-core check.
+- `model/patches/` — `nemochonk-recipes-{heretic,gb10,slim,greedy}.patch` (exporter variants) and `nemochonk-flare-aware.patch` (lab runtime for `gdp-aware`, never built by the launcher).
+- `model/scripts/build_recipe_patches.py` — regenerates the recipe patches from a recipes checkout at the pinned commit (`--check` compares).
+- `model/recipe_overlay/slim_bf16.py` — added to the recipes by the slim patch.
+- `model/tools/` — `nemochonk_bench.py`, `bench_load.py`, `bench_prefix.py`, `bench_multiturn.py`, `bench_openai.py`, `reasoning_policy.py`, `steering.py`, `distill_mtp.py`, `qualify.py`, `mmlu_cases.py`, `nemochonk_quality_cases.py`, `vision_cases.py`, `retrieval.py`, `workloads.py`, `plan_checkpoint.py`. Names that a core `tools/` module already uses get a `nemochonk_` prefix, because `tools/` comes first on `PYTHONPATH`.
+- `model/contrib/nemochonk-policy.service` — `systemd --user` unit for the reasoning-policy gateway; the server unit comes from `tools/systemd_unit.py`.
+- `model/requirements/eval.txt` — `duckdb`, `pillow` for the MMLU and vision suites.
+- `model/tests/` — CPU-only `unittest` modules; `test_profiles.py` drives `./start.sh --dry-run`, `DRY_RUN=1 scripts/prepare.sh` and a start against a fake Flare in a temporary copy of the checkout.
+- `model/ci.sh` — run by the core CI `model` job: eval.txt tests and the recipe patch regeneration check.
 
 ## Hardware & Environment Assumptions
 
-- **Serving/export target:** Linux `aarch64` on NVIDIA DGX Spark with GPU 0 = GB10 (`compute_cap` `12.1`), the system `python3` at 3.12 or newer (3.12 on Ubuntu 24.04, 3.14 on Ubuntu 26.04), CUDA 13.x with CUPTI headers and `libcupti.so`, Rust 1.88+ (`cargo`, `rustc`), `git`, `cmake`, `ninja`, `pkg-config`, `protoc`, `c++`, `make`, `libssl-dev`, `liburing-dev`.
-- **Unit tests:** Run on Linux/POSIX with `python3` (note: `tests/test_workflow.py` executes `./start.sh`, `./stop.sh`, and `./scripts/prepare.sh` via `bash`, uses `fcntl`/`os.pidfd_open` paths on Linux, and requires `duckdb` + `pillow` from `requirements/eval.txt` for `test_mmlu_splits.py` and `test_vision_cases.py`).
+- **Serving/export target:** Linux `aarch64` on NVIDIA DGX Spark with GPU 0 = GB10 (`compute_cap` `12.1`), the system `python3` at 3.12 or newer (3.12 on Ubuntu 24.04, 3.14 on Ubuntu 26.04), CUDA 13.x with CUPTI, and the native build tools that `./start.sh` checks.
+- **Unit tests:** Linux with `python3` 3.12 or 3.14. The MMLU and vision tests skip unless `model/requirements/eval.txt` is installed; `test_slim_bf16.py` needs `torch`.
 
 ## Verified Commands
 
 ```bash
 # Preview export and serve commands without touching disk or network (default profile: gdp-fast-packed)
 ./start.sh --dry-run
-./start.sh --dry-run --profile draft
+FLARE_PROFILE=draft ./start.sh --dry-run
+DRY_RUN=1 scripts/prepare.sh
 
-# Check GB10 host and checkpoint metadata without downloading 63 GB weights (requires DGX Spark)
-./scripts/prepare.sh --plan
-
-# Export signed core without starting the server (requires idle DGX Spark)
-./scripts/prepare.sh
+# Export a signed core without starting the server (requires idle DGX Spark)
+scripts/prepare.sh
 
 # Start / stop managed loopback server on 127.0.0.1:8888
 ./start.sh
 ./stop.sh
 
-# Run CPU unit tests (install requirements/eval.txt first so MMLU and vision unit tests run)
-python3 -m pip install -r requirements/eval.txt
-python3 -m unittest discover -s tests -v
+# CPU checks: core and model tests, manifest digests, template.lock
+scripts/check-offline.sh
+python3 -B tools/stack.py validate --digests
+python3 -B tools/template_sync.py verify
+python3 scripts/check-patches.py --hyperflare DIR --recipes DIR   # local clones with the pinned commits
+python3 model/scripts/build_recipe_patches.py --check RECIPES_DIR
 
 # Benchmark a running local server (new receipt path required)
-python3 tools/bench.py --case retrieval --label gdp-fast-packed --receipt .work/bench.json
-python3 tools/bench_load.py --clients 4 --label gdp-fast-packed --receipt .work/load.json
-python3 tools/bench_prefix.py --concurrency 4 --warm-queries 16 --label gdp-fast-packed --receipt .work/prefix.json
+python3 model/tools/nemochonk_bench.py --case retrieval --label gdp-fast-packed --receipt work/bench.json
+python3 model/tools/bench_load.py --clients 4 --label gdp-fast-packed --receipt work/load.json
+python3 model/tools/bench_prefix.py --concurrency 4 --warm-queries 16 --label gdp-fast-packed --receipt work/prefix.json
 
 # Run qualification suites against a running server
-python3 tools/qualify.py photos
-python3 tools/qualify.py quality --label gdp-fast-packed --receipt .work/quality.jsonl
+python3 model/tools/qualify.py photos
+python3 model/tools/qualify.py quality --label gdp-fast-packed --receipt work/quality.jsonl
 ```
 
 There is no configured linter, formatter, type checker, or package build step; do not invent commands that do not exist in the repository.
 
 ## Coding Conventions & Invariants
 
-- **Strict `.env` parsing:** `tools/launch.py:configure()` accepts only the allowlisted keys in `.env.example` as literal `KEY=value` lines (no quotes, variable expansion, or inline comments). When adding a knob, update `configure()`, `.env.example`, `README.md`, and `tests/test_workflow.py` together.
-- **Core cache isolation:** Core marker names (`state / f'core-{digest[:24]}'`) hash `stack.BUILD_ID`, `stack.MODEL`, Ignition export flags, `tools/export.py` bytes, `patches/ignition-no-gpu-kv-codec.diff` bytes, and `recipe_patches.patch_digest(...)`. Any change that alters exported graph semantics must participate in that digest so incompatible cores are never silently reused.
-- **Immutable pinned sources:** Never mutate `$STATE_DIR/build/<BUILD_ID>/recipes` or `engine` in place. Recipe overlays in `tools/recipe_patches.py`, the Ignition codec patch in `tools/launch.py:ignition_root()`, and the `gdp-aware` binary build in `tools/launch.py:prepare_aware()` copy source trees into `tempfile.TemporaryDirectory` first and refuse inexact matches.
-- **Two interpreters:** The launcher, benchmarks, and CPU tests run on whichever `python3` is on `PATH` and must work on both 3.12 and 3.14; the launcher and benchmarks use the standard library only. Code that imports `torch` (`tools/export.py`, `tools/distill_mtp.py distill`, `tools/steering.py extract`, `tests/test_slim_bf16.py`) runs on the exporter environment's CPython 3.12, whose version comes from `requires-python` in `requirements/pyproject.toml`. `stack.install()` passes `--managed-python` with `UV_PYTHON_INSTALL_DIR=<build>/python` and `UV_NO_CONFIG=1`, so a user-level `uv.toml` or global Python pin cannot change that interpreter; never pass the launcher's `sys.executable` to uv, and never name `python3.12` in an entrypoint.
-- **Process & state safety:**
-  - `STATE_DIR` must be an absolute, non-symlink directory owned by `os.getuid()` with mode `0o700`, and empty on first initialization (guarded by `server.lock`).
-  - `stop()` verifies `/proc/<pid>/exe` and `/proc/<pid>/fd/<lock>` via `os.pidfd_open` before sending `SIGTERM` — never weaken this check to raw PID signaling.
-  - Server binds strictly to `127.0.0.1` (`--host 127.0.0.1 --no-advertise --verify-weights --offline`).
-- **Receipt hygiene:** Benchmark and qualification tools open `--receipt` with mode `'x'` (never clobbering prior runs) and omit prompt/completion text by default so private transcripts and secrets are not leaked into artifacts. Keep `.work/`, `.env`, and `STATE_DIR` out of Git.
+- **Strict `.env` parsing:** the core parser accepts its own allowlist plus `model/env-keys.txt`. When adding a NemoChonk knob, update `model/env-keys.txt`, the code that reads it (`model/launch.py` or `model/config.sh`), `.env.example`, `README.md`, and `model/tests/test_profiles.py` together. `.env.example` must keep giving the same dry run as no `.env` at all (a test checks this).
+- **Core record isolation:** `model/launch.py plan()` names the core record `core-<release>-<digest>.path` from the release and its engine/recipes commits, the checkpoint pin, the recipe alias, the exporter variant, every export argument, the digests of the exporter's engine patches, lock and recipe patches (from `model/stack.json` inputs), and the SHA-256 of any steering sidecar or MTP overlay. Anything that changes the exported graph must enter that digest so incompatible cores are never reused. Serving-only settings (drafts, verification, prefix cache, server config, scheduler) must not. The core reuses an installed `work/tools/exporter-<release>-<variant>` by name and checks only its dependency lock, so a changed variant patch stack or commit pin needs a new variant name (or the old exporter link moved aside); otherwise a new core record is exported with old recipe code.
+- **Patches, not in-place edits:** recipe changes are static patches in `model/patches/`, listed in `model/stack.json` with their digests and regenerated by `model/scripts/build_recipe_patches.py`; `scripts/check-patches.py` must keep every stack applying. Never mutate the installed sources under `work/tools`.
+- **Two interpreters:** the launcher, benchmarks, and CPU tests must work on Python 3.12 and 3.14 with the standard library. Code that imports `torch` (`model/tools/distill_mtp.py distill`, `model/tools/steering.py extract`, `model/tests/test_slim_bf16.py`) or the recipes (`model/tools/plan_checkpoint.py`) runs on the exporter's CPython 3.12.
+- **Process & state safety:** the core owns `STATE_DIR` checks, locking, the pidfd-verified `stop`, and loopback-only defaults (`HOST=0.0.0.0` needs an API key file). Serving always passes `--offline --verify-weights --no-advertise`.
+- **Receipt hygiene:** benchmark and qualification tools open `--receipt` with mode `'x'` (never clobbering prior runs) and omit prompt/completion text by default. Keep receipts and evaluation data under `work/`, and keep `.env` and `STATE_DIR` out of Git.

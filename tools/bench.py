@@ -1,215 +1,221 @@
 #!/usr/bin/env python3
-"""Measure serial native Flare chat requests. Only the label and synthetic metadata are saved."""
-import argparse
-from contextlib import closing, nullcontext
-from http.client import HTTPConnection, HTTPException
-import json
+"""Prefill and decode benchmark against the running server.
+
+Each prefill row uses different random prose. The benchmark rejects cache reuse beyond the shared chat template prefix
+(44 tokens on v1.1.4). With --seed, the prompts also match across invocations: use a cold prompt cache when repeating a seed.
+Reports server prefill seconds and throughput over prompt tokens minus cached tokens, client TTFT, and server decode rate.
+
+Usage: tools/bench.py [label] [--seed N] [--strict-sampling]
+API_URL defaults to http://127.0.0.1:$PORT with PORT 8888. DECODE_ONLY=1 skips prefill. API_KEY, when set, is sent
+as a bearer token by tools/client.py, which checks the address, uses no proxy, and never follows a redirect.
+An incomplete, erroneous or non-SSE stream is not a timing.
+"""
+import http.client
 import math
-from pathlib import Path
+import os
 import random
-import secrets
-from statistics import median
+import statistics
 import sys
 import time
 
-from stack import NAME as MODEL
+import client
 
-PARAMS = dict(model=MODEL, stream=False, temperature=1.0, top_p=1.0, min_p=0.005, max_tokens=8192)
-
-
-def task(case):
-    if case == "retrieval":
-        codes = random.Random(41).sample(range(10000000, 100000000), 384)
-        records = "\n".join(f"Locker {i:03d}: {code}" for i, code in enumerate(codes))
-        return f"{records}\nReturn only the eight-digit code for locker 217.", str(codes[217])
-    if case == "code":
-        return ('''What does this Python 3.12 program print? Return only the JSON array.
-import json
-cache = {}
-misses = []
-for key in "abacbadcb":
-    if key in cache:
-        del cache[key]
-    else:
-        misses.append(key)
-        if len(cache) == 3:
-            del cache[next(iter(cache))]
-    cache[key] = True
-print(json.dumps(["".join(misses), "".join(cache)]))''', ["abcdcb", "dcb"])
-    if case == "json":
-        return ("Scores: Mira 15, Jo 8, Kai 29, Zoe 12. Return only a JSON array of names "
-                "in descending score order, excluding scores below 10.", ["Kai", "Mira", "Zoe"])
-    return "Compute (437 * 83) - (126 * 17). Reply with only the integer, no separators.", str(437 * 83 - 126 * 17)
+WORDS = ("time year people way day man thing woman life child world school state family student group country "
+         "problem hand part place case week company system program question work government number night point "
+         "home water room mother area money story fact month lot right study book eye job word business issue "
+         "side kind head house service friend father power hour game line end member law car city community name "
+         "president team minute idea kid body information back parent face others level office door health person "
+         "art war history party result change morning reason research girl guy moment air teacher force education "
+         "river mountain signal engine garden theory market winter method bridge letter window voice paper field").split()
+SIZES = [(8_000, 1), (16_000, 1), (32_000, 1), (64_000, 1)]
+# The engine resumes a new conversation from the chat template's opening, which every prompt shares (44 tokens on v1.1.4).
+# A prompt of random prose that reuses more than this has hit the prompt cache, and its prefill time says nothing about prefill.
+MAX_SHARED_PREFIX = 256
+_MATCHED_TOP_P, _MATCHED_TOP_K = 0.95, 20
+_CODE_TEMPERATURE, _CHAT_TEMPERATURE = 0.7, 1.0
 
 
-def correct(text, expected):
-    if not isinstance(text, str):
+def prose(tokens: int, seed: int) -> str:
+    rng = random.Random(seed)
+    out = []
+    while len(out) < tokens * 0.72:          # ~1.14 tokens a word: the prompt comes out at ~0.82 x tokens
+        sentence = [rng.choice(WORDS) for _ in range(rng.randint(6, 16))]
+        out += sentence[:-1] + [sentence[-1] + "."]
+    return " ".join(out)
+
+
+def check_fresh(rs: list) -> None:
+    """Exit if a prompt of `rs` (results of run) reused more than the template's opening from the prompt cache. Explicit
+    checks, not assertions: they hold under `python -O`, and a count that is not a whole number is never compared."""
+    for row in rs:
+        cached, prompt = row.get("cached"), row.get("prompt_tokens")
+        if type(prompt) is not int or prompt <= 0 or type(cached) is not int or not 0 <= cached <= prompt:
+            sys.exit("invalid prompt/cache counts: cannot tell whether the prompts are fresh")
+        if cached > MAX_SHARED_PREFIX:
+            sys.exit(f"prompt cache hit ({cached} tokens reused, more than the {MAX_SHARED_PREFIX} the chat template "
+                     "shares): prompts are not fresh")
+
+
+def prefilled(r: dict) -> int:
+    """The prompt tokens the server prefilled: all but the cached ones."""
+    return r["prompt_tokens"] - r["cached"]
+
+
+def _finite_number(value) -> bool:
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:  # a JSON integer can exceed floating-point range
         return False
-    if isinstance(expected, list):
-        try:
-            return json.loads(text) == expected
-        except (ValueError, RecursionError):
-            return False
-    return text.strip() == expected
 
 
-def count(obj, key):
-    n = obj[key]
-    if type(n) is not int or n < 0:
-        raise ValueError(key)
-    return n
+def _sampling_request(temperature, seed):
+    fields = {} if temperature is None else {"temperature": temperature}
+    if seed is not None:
+        fields.update(seed=seed, top_p=_MATCHED_TOP_P, top_k=_MATCHED_TOP_K)
+    return fields
 
 
-def positive(x):
-    if type(x) not in (float, int) or not math.isfinite(x) or x <= 0:
-        raise ValueError("invalid timing")
-    return x
+def print_sampling(seed: int | None, *, strict=False) -> None:
+    """Print requested and model-card-implied settings before any timed request."""
+    if seed is None:
+        print("sampling requested: temperature=0 for single code and bursts; single chat/prefill omit temperature; "
+              "top_p, top_k and seed omitted")
+    else:
+        print(client._one_line(f"sampling requested (matched): temperature={_CODE_TEMPERATURE} for code/bursts, "
+                               f"temperature={_CHAT_TEMPERATURE} for single chat and prefill; "
+                               f"top_p={_MATCHED_TOP_P}, top_k={_MATCHED_TOP_K}, "
+                               f"seed={seed} (base; add the repetition index for prefill and decode; "
+                               "clients in the same burst share a seed)", None))
+        print("matching --seed runs on the same server requires a cold prompt cache")
+    print("thinking requested: off (chat_template_kwargs.enable_thinking=false)")
+    metadata = client.model_sampling(lookup=strict)
+    for label, temperature in (("code/bursts", 0 if seed is None else _CODE_TEMPERATURE),
+                               ("single chat/prefill", None if seed is None else _CHAT_TEMPERATURE)):
+        request = _sampling_request(temperature, seed)
+        rows = client.sampling_summary(request, metadata=metadata)
+        if label == "code/bursts":
+            defaults = [f"{f}={r['default']}" for f, r in rows.items() if r['default'] is not None]
+            ranges = [f"{f}={r['bounds']}" for f, r in rows.items() if r['bounds'] is not None]
+            print(client._one_line("sampling advertised defaults: " + (", ".join(defaults) or "unknown"), None))
+            print(client._one_line("sampling advertised ranges: " + (", ".join(ranges) or "unknown"), None))
+        implied = [f"{f}={r['implied']} ({r['status']})" if r['implied'] is not None else f"{f}=unknown"
+                   for f, r in rows.items()]
+        print(client._one_line(f"sampling implied by /v1/models ({label}): " + ", ".join(implied), None))
+        if strict:
+            client.check_sampling(request, strict=True, metadata=metadata)
+    print("effective sampling is not confirmed by generation replies")
+    print("timing: prefill is server time for uncached tokens; TTFT is client request start to first content or reasoning; "
+          "native server decode rate uses inter-token intervals (generated tokens minus one)")
 
 
-def nonnegative(x):
-    if type(x) not in (float, int) or not math.isfinite(x) or x < 0:
-        raise ValueError("invalid timing")
-    return x
-
-
-def metrics(reply):
-    t = reply["timings"]
-    row = {k: count(t, k) for k in ("cache_n", "prompt_n", "predicted_n")}
-    row["prompt_ms"] = positive(t["prompt_ms"])
-    row["predicted_ms"] = nonnegative(t["predicted_ms"])
-    # Native prompt_n excludes cache hits. First-to-last decode spans n - 1 intervals;
-    # single-step completions emit all tokens in one batch so predicted_ms == 0.
-    prompt = row["cache_n"] + row["prompt_n"]
-    generated = row["predicted_n"]
-    if not generated:
-        raise ValueError("empty completion")
-    has_intervals = row["predicted_ms"] > 0 and generated > 1
-    rate = positive((generated - 1) * 1000 / row["predicted_ms"]) if has_intervals else 0.0
-    reported = nonnegative(t.get("predicted_per_second", rate))
-    if not prompt or not math.isclose(reported, rate, rel_tol=0.001, abs_tol=1e-9):
-        raise ValueError("inconsistent timings")
-    row["prompt_tokens"] = prompt
-    if has_intervals:
-        row["decode_tps"] = rate
-    if "draft_n" in t or "draft_n_accepted" in t:
-        row.update(draft_n=count(t, "draft_n"), draft_n_accepted=count(t, "draft_n_accepted"))
-        if not row["draft_n"] or row["draft_n_accepted"] > row["draft_n"]:
-            raise ValueError("impossible draft count")
-    usage = reply["usage"]
-    for key, value in (("prompt_tokens", prompt), ("completion_tokens", generated)):
-        if count(usage, key) != value:
-            raise ValueError("usage mismatch")
-    prompt_details = usage.get("prompt_tokens_details") or {}
-    if "cached_tokens" in prompt_details and count(prompt_details, "cached_tokens") != row["cache_n"]:
-        raise ValueError("cache usage mismatch")
-    details = usage.get("completion_tokens_details") or {}
-    if "reasoning_tokens" in details:
-        row["reasoning_tokens"] = count(details, "reasoning_tokens")
-        if row["reasoning_tokens"] > generated:
-            raise ValueError("impossible reasoning count")
-    return row
-
-
-def request(port, body, expected):
-    row = {"errors": []}
-    start = time.perf_counter()
+def run(prompt: str, max_tokens: int, temperature=None, *, seed: int | None = None) -> dict:
+    """Time one streamed request. Callers resolve the model first and choose the workload temperature in matched mode."""
+    body = {"model": client.model_id(), "stream": True, "max_tokens": max_tokens,
+            "stream_options": {"include_usage": True}, "messages": [{"role": "user", "content": prompt}],
+            "chat_template_kwargs": {"enable_thinking": False}, **_sampling_request(temperature, seed)}
+    start, first, tf, usage, timings = time.perf_counter(), None, {}, {}, {}
     try:
-        with closing(HTTPConnection("127.0.0.1", port, timeout=1200)) as conn:
-            conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
-            with conn.getresponse() as response:
-                row["status"] = response.status
-                if response.status != 200:
-                    row["errors"].append("http")
-                    return row
-                data = response.read()
-    except (OSError, HTTPException):
-        row["errors"].append("transport")
-        return row
-    finally:
-        row["wall_ms"] = (time.perf_counter() - start) * 1000
+        with client._open("/v1/chat/completions", body, 3600) as response:
+            for chunk in client.stream_events("/v1/chat/completions", response):
+                delta = (chunk["choices"][0].get("delta") or {}) if chunk.get("choices") else {}
+                if first is None and (delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning")):
+                    first = time.perf_counter()
+                # Runtime stats and usage can arrive in separate chunks.
+                tf = chunk.get("tensorfold") or tf
+                if isinstance(chunk.get("timings"), dict):
+                    timings = chunk["timings"]
+                usage = chunk.get("usage") or usage
+        if first is None:
+            sys.exit("the stream carried no output token")
+        if timings:
+            # Hyperflare measures prefill and the intervals *between* generated tokens in ms.
+            # usage.prompt_tokens already includes cached tokens; timings.prompt_n does not.
+            tf = {"tokens_per_second": timings.get("predicted_per_second"), "cached": timings.get("cache_n")}
+            if "predicted_n" in timings:
+                tf["predicted_n"] = timings["predicted_n"]
+            for field, name in (("prompt_ms", "prefill_seconds"), ("predicted_ms", "seconds")):
+                ms = timings.get(field)
+                if _finite_number(ms) and ms > 0:
+                    tf[name] = ms / 1000
+        return normalize(tf, usage, first - start)
+    except client.ApiError as exc:
+        sys.exit(str(exc))
+    except (OSError, http.client.HTTPException) as exc:
+        sys.exit(f"the stream did not complete ({type(exc).__name__})")
+
+
+def normalize(tf: dict, usage: dict, ttft: float) -> dict:
+    """Combine server timings in seconds with OpenAI token usage, retaining older receipt formats."""
+
+    def pick(*names):
+        return next((tf[n] for n in names if tf.get(n) is not None), None)
+
+    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+    if cached is None:
+        cached = tf.get("cached")
+    completion = usage.get("completion_tokens", tf.get("completion_tokens"))
+    rate = pick("tokens_per_second", "decode_tps")
+    elapsed = pick("decode_seconds", "decode_s")
+    # Current native `seconds` times the tokens after the first. Keep the legacy full-count fallback.
+    legacy = elapsed is not None
+    if not legacy:
+        elapsed = tf.get("seconds")
+    count = completion if legacy else tf.get("predicted_n", completion)
+    if (rate is None and type(count) is int and count > (0 if legacy else 1) and _finite_number(count)
+            and _finite_number(elapsed) and elapsed > 0):
+        rate = (count if legacy else count - 1) / elapsed
+    return {"prompt_tokens": usage.get("prompt_tokens", tf.get("prompt_tokens")),
+            "completion_tokens": completion, "cached": cached,
+            "prefill_s": pick("prefill_seconds", "prefill_s"),
+            "decode_tps": rate, "decode_s": elapsed, "ttft": ttft}
+
+
+def main() -> None:
+    p = client.ArgumentParser(description="Benchmark prefill and decode with thinking disabled.")
+    p.add_argument("label", nargs="?", default="run")
+    p.add_argument("--seed", type=int, metavar="N", help="match sampling and prefill prompts across runs (nonnegative)")
+    p.add_argument("--strict-sampling", action="store_true", help="refuse clamped or unverifiable sampling before timing")
+    args = p.parse_args()
+    seed = args.seed
+    if seed is not None and seed < 0:
+        p.error("--seed must be nonnegative")
     try:
-        reply = json.loads(data)
-        choice, = reply["choices"]
-        if reply.get("model") != MODEL:
-            row["errors"].append("wrong_model")
-        finish = choice["finish_reason"]
-        if finish != "stop":
-            row["errors"].append("truncated" if finish == "length" else "unexpected_finish")
-        if not correct(choice["message"].get("content"), expected):
-            row["errors"].append("wrong_answer")
-    except (KeyError, TypeError, AttributeError, ValueError, RecursionError):
-        row["errors"].append("invalid_response")
-        return row
-    try:
-        row.update(metrics(reply))
-    except (KeyError, TypeError, AttributeError, ValueError, OverflowError):
-        row["errors"].append("invalid_timings_or_usage")
-    return row
-
-
-def benchmark(args):
-    prompt, expected = task(args.case)
-    params = dict(PARAMS, reasoning_effort=args.effort)
-    shared = secrets.token_hex(8) if args.repeat_prefix else None
-    rows = []
-    for i in range(-args.warmup, args.runs):
-        salt = shared or secrets.token_hex(8)
-        message = {"role": "user", "content": prompt}
-        seed = (42 + i) % 2**32
-        body = json.dumps(dict(params, seed=seed, cache_salt=salt, messages=[message])).encode()
-        row = request(args.port, body, expected)
-        if not row["errors"] and not shared and row["cache_n"]:
-            row["errors"].append("unexpected_cache_hit")
-        if not row["errors"] and shared and i >= 0 and not row["cache_n"]:
-            row["errors"].append("cache_miss")
-        row.update(warmup=i < 0, seed=seed)
-        rows.append(row)
-        print(f"{i}: {row['errors'] or 'ok'} ({row['wall_ms']:.1f} ms)", file=sys.stderr)
-        if "transport" in row["errors"] or "http" in row["errors"]:
-            break
-    measured = [r for r in rows if not r["warmup"]]
-    valid = [r for r in measured if not r["errors"]]
-    summary = {}
-    for key in ("wall_ms", "prompt_tokens", "cache_n", "prompt_n", "prompt_ms", "predicted_n",
-                "predicted_ms", "decode_tps", "reasoning_tokens", "draft_n", "draft_n_accepted"):
-        values = [r[key] for r in valid if key in r]
-        if values:
-            summary[key] = dict(n=len(values), median=median(values), min=min(values), max=max(values))
-    offered = sum(r.get("draft_n", 0) for r in valid)
-    if offered:
-        summary["draft_acceptance"] = sum(r.get("draft_n_accepted", 0) for r in valid) / offered
-    return dict(valid=len(valid) == args.runs and not any(r["errors"] for r in rows),
-                label=args.label, port=args.port, case=args.case, params=params, repeat_prefix=args.repeat_prefix,
-                runs=args.runs, warmup=args.warmup, samples=rows, passed=len(valid), failed=len(measured)-len(valid),
-                warmup_failed=sum(bool(r["errors"]) for r in rows if r["warmup"]), summary=summary)
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, default=8888)
-    parser.add_argument("--runs", type=int, default=5)
-    parser.add_argument("--warmup", type=int, default=1)
-    parser.add_argument("--effort", choices=("none", "low", "high", "max"), default="low")
-    parser.add_argument("--case", choices=("arithmetic", "retrieval", "json", "code"), default="arithmetic")
-    parser.add_argument("--repeat-prefix", action="store_true", help="Reuse one prompt including warmups")
-    parser.add_argument("--receipt", type=Path, metavar="PATH", help="Write a new JSON file")
-    parser.add_argument("--label", default="", help="Saved verbatim; do not include secrets")
-    args = parser.parse_args()
-    if args.repeat_prefix and not args.warmup:
-        parser.error("--repeat-prefix requires at least one warmup")
-    if not 1 <= args.port <= 65535 or args.runs < 1 or args.warmup < 0:
-        parser.error("port must be 1..65535, runs positive and warmup nonnegative")
-    try:
-        with args.receipt.open("x", encoding="utf-8") if args.receipt else nullcontext() as output:
-            report = benchmark(args)
-            text = json.dumps(report, indent=2, allow_nan=False)
-            if output is not None:
-                print(text, file=output)
-            print(text)
-    except OSError as exc:
-        parser.error(f"output failed: {exc.strerror}")
-    return int(not report["valid"])
+        client.model_id()  # the server and the model are checked and named before anything is timed
+        print(f"== {client._one_line(args.label, limit=None)}")
+        print_sampling(seed, strict=args.strict_sampling)
+    except client.ApiError as exc:
+        sys.exit(str(exc))
+    prompt_seed = time.time_ns() if seed is None else seed
+    for tokens, runs in ([] if os.environ.get("DECODE_ONLY") else SIZES):
+        rs = []
+        for i in range(runs):
+            prompt = prose(tokens, prompt_seed) + "\n\nSummarize the text above in one sentence."
+            prompt_seed += 1  # vary the prefix even when the token size or sampling seed is reused
+            rs.append(run(prompt, 16, None if seed is None else _CHAT_TEMPERATURE,
+                          seed=None if seed is None else seed + i))
+        missing = [k for k in ("prompt_tokens", "cached", "prefill_s") if any(r[k] is None for r in rs)]
+        if missing:
+            sys.exit(f"the server's reply carries no {', '.join(missing)}: this script does not know its stats layout")
+        check_fresh(rs)
+        if not all(_finite_number(r["prefill_s"]) and r["prefill_s"] > 0 for r in rs):
+            sys.exit("the server's reply carries an invalid prefill duration")
+        n = statistics.median(r["prompt_tokens"] for r in rs)
+        tps = statistics.median(prefilled(r) / r["prefill_s"] for r in rs)
+        shared = statistics.median(r["cached"] for r in rs)
+        pre = statistics.median(r["prefill_s"] for r in rs)
+        ttft = statistics.median(r["ttft"] for r in rs)
+        each = ", ".join("%.2f" % r["prefill_s"] for r in rs)
+        print(f"prefill {n:>7,.0f} tok: {pre:7.2f} s  {tps:6.0f} tok/s  TTFT {ttft:6.2f} s"
+              f"  ({shared:,.0f} cached; {runs} run{'s' if runs > 1 else ''}, each {each} s)")
+    for name, prompt, temp in (("code", "Write a Python quicksort with docstring and tests.",
+                               0 if seed is None else _CODE_TEMPERATURE),
+                               ("chat", "Explain why the sky is blue in a few paragraphs.",
+                               None if seed is None else _CHAT_TEMPERATURE)):
+        tps = [run(prompt, 256, temp, seed=None if seed is None else seed + i)["decode_tps"] for i in range(5)]
+        if not all(_finite_number(v) and v > 0 for v in tps):
+            sys.exit("the server's reply carries no decode speed: this script does not know its stats layout")
+        print(f"decode {name:12s}: {statistics.median(tps):5.1f} tok/s (median of 5)")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
